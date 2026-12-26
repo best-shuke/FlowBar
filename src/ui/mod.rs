@@ -1829,41 +1829,66 @@ struct ProfileStamp {
     #[cfg(unix)]
     inode: u64,
     #[cfg(windows)]
-    created: SystemTime,
+    identity: (u32, u32, u32),
 }
 
 impl ProfileStamp {
-    fn read(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+    fn read(file: &fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
         Some(Self {
             modified: meta.modified().ok()?,
             len: meta.len(),
             #[cfg(unix)]
             inode: std::os::unix::fs::MetadataExt::ino(&meta),
             #[cfg(windows)]
-            created: meta.created().ok()?,
+            identity: Self::file_id(file)?,
         })
+    }
+
+    // An atomic replacement on Windows can preserve both creation and write
+    // times. Use the volume and file index from the same handle as the YAML.
+    #[cfg(windows)]
+    fn file_id(file: &fs::File) -> Option<(u32, u32, u32)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns the handle for this call and info is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+        {
+            return None;
+        }
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
     }
 }
 
 impl App {
     // A successful download has already been parsed by a worker.
     fn remember_summary(&self, name: &str, summary: config::Summary) {
-        if let Some(stamp) = ProfileStamp::read(&config::profile_path(name)) {
+        if let Some(stamp) = fs::File::open(config::profile_path(name))
+            .ok()
+            .and_then(|file| ProfileStamp::read(&file))
+        {
             self.summaries
                 .borrow_mut()
                 .insert(name.into(), (stamp, summary));
         }
     }
     fn profile_summary(&self, name: &str) -> Option<config::Summary> {
-        let path = config::profile_path(name);
-        let stamp = ProfileStamp::read(&path);
+        let file = fs::File::open(config::profile_path(name)).ok()?;
+        let stamp = ProfileStamp::read(&file);
         if let Some((cached, counts)) = self.summaries.borrow().get(name) {
             if Some(cached) == stamp.as_ref() {
                 return Some(*counts);
             }
         }
-        let summary = config::summary(&fs::read_to_string(path).ok()?).ok()?;
+        let summary = config::summary(&std::io::read_to_string(file).ok()?).ok()?;
         if let Some(stamp) = stamp {
             self.summaries
                 .borrow_mut()
@@ -2156,8 +2181,17 @@ mod tests {
         let source = "proxies: []\nrules: ['MATCH,DIRECT']";
         let next = "proxies: []\nrules: []";
         config::store_profile("test", source).unwrap();
+        let path = config::profile_path("test");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(app.profile_summary("test").unwrap().rules, 1);
         config::store_profile("test", &format!("{next:width$}", width = source.len())).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(app.profile_summary("test").unwrap().rules, 0);
         fs::remove_file(config::profile_path("test")).unwrap();
         assert!(app.profile_summary("test").is_none());
