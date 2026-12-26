@@ -94,7 +94,7 @@ CI 会把打包好的 macOS 应用存成 `FlowBar-macos-arm64` 附件，保留 1
 2. 提交并推送，等 CI 通过。
 3. 打标签并推送：`git tag v0.3.0 && git push origin v0.3.0`。
 
-推送标签后，`.github/workflows/release.yml` 会核对版本号，下载并校验固定版本的 mihomo 和当天的地理数据库，跑一遍测试，然后构建 5 个压缩包（macOS arm64、Windows x86_64 / ARM64、Linux x86_64 / ARM64）和 2 个 Windows 安装程序，连同 `scripts/install.sh`、`scripts/install.ps1` 一起发布 Release。安装脚本总是取最新的 Release，文档里也用 `releases/latest/download/` 链接它们。仓库必须是公开的，应用和安装脚本才能读到 Release。
+推送标签后，`.github/workflows/release.yml` 会核对版本号，下载并校验固定版本的 mihomo 和当天的地理数据库，跑一遍测试，然后构建 5 个压缩包（macOS arm64、Windows x86_64 / ARM64、Linux x86_64 / ARM64）和 2 个 Windows 安装程序，核对归档和文件清单后，连同 `scripts/install.sh`、`scripts/install.ps1` 和 `SHA256SUMS` 一起发布 Release。安装脚本总是取最新的 Release，文档里也用 `releases/latest/download/` 链接它们。仓库必须是公开的，应用和安装脚本才能读到 Release。
 
 应用内更新下载的是压缩包，靠 `FlowBar-<版本>-<系统>-<架构>.zip` / `.tar.gz` 这个文件名找到它，不能改名。
 

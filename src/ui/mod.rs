@@ -723,6 +723,7 @@ impl App {
         let mut refresh = false;
         let mut errors = vec![];
         let mut notices = vec![];
+        let mut page_only = None;
         let (mut offer, mut staged, mut due, mut restart) = (None, None, false, false);
         let mut downloads = vec![];
         for event in events {
@@ -853,6 +854,13 @@ impl App {
                                 }
                                 ui.update = Update::Available(release);
                             }
+                            Ok(update::Check::PageOnly(version)) => {
+                                // Keep automatic checks quiet and retry for metadata next hour.
+                                ui.checked = None;
+                                if manual {
+                                    page_only = Some(version);
+                                }
+                            }
                             Ok(update::Check::Current) => {
                                 ui.checked = Some(SystemTime::now());
                                 if manual {
@@ -908,6 +916,16 @@ impl App {
         }
         for notice in notices {
             shell.alert("FlowBar", &notice, &[]);
+        }
+        if let Some(version) = page_only {
+            let choice = shell.alert(
+                &format!("FlowBar {version} 已发布"),
+                "暂时无法获取安装包信息。可以稍后重新检查更新，或查看 GitHub 正式发布页。",
+                &["稍后", "查看发布页"],
+            );
+            if choice == 1 {
+                sys::open_url(&update::release_page(&version));
+            }
         }
         if let Some(release) = offer {
             self.offer_update(shell, &release);
@@ -2144,6 +2162,33 @@ mod tests {
         fs::remove_file(config::profile_path("test")).unwrap();
         assert!(app.profile_summary("test").is_none());
         config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+    }
+
+    #[test]
+    fn page_only_update_is_retryable_and_never_offers_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let app = App::new(|| {});
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+        let shell = Mock::default();
+        for manual in [false, true] {
+            app.ui.borrow_mut().update = Update::Checking;
+            (app.emit)(Event::Update(update::Event::Checked(
+                manual,
+                Ok(update::Check::PageOnly("999.0.0".into())),
+            )));
+            app.drain(&shell);
+            assert!(matches!(app.ui.borrow().update, Update::Idle));
+            assert_eq!(
+                update_entry(&app.ui.borrow().update).1,
+                Some(Action::CheckUpdate)
+            );
+            if manual {
+                assert_eq!(shell.take_alerts(), ["FlowBar 999.0.0 已发布"]);
+            } else {
+                assert!(shell.take_alerts().is_empty());
+            }
+        }
     }
 
     #[test]

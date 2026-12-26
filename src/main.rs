@@ -97,6 +97,10 @@ fn entry() -> Result<()> {
             update::Check::Available(release) => {
                 println!("可以更新到 {}：{}", release.version(), release.html_url)
             }
+            update::Check::PageOnly(version) => println!(
+                "已发布 {version}，暂时无法获取安装包信息。发布页 {}",
+                update::release_page(&version)
+            ),
             update::Check::Current => println!("已是最新版本（{}）。", update::CURRENT),
             update::Check::Unavailable => bail!(update::UNAVAILABLE),
         },

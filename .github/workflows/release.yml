@@ -119,7 +119,9 @@ jobs:
 
       - name: Core smoke test
         if: matrix.target == ''
-        run: python3 scripts/smoke-test.py
+        run: |
+          python3 scripts/smoke-test.py
+          python3 scripts/stability-test.py --cycles 3
 
       - name: Package
         run: |
@@ -162,12 +164,30 @@ jobs:
           path: assets
           merge-multiple: true
 
-      # Attached to every release, the install scripts stay at releases/latest/download.
+      - name: Verify the release set and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cp scripts/install.sh scripts/install.ps1 assets/
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          cd assets
+          files=(FlowBar-"$VERSION"-macos-arm64.zip
+                 FlowBar-"$VERSION"-linux-{arm64,x86_64}.tar.gz
+                 FlowBar-"$VERSION"-windows-{arm64,x86_64}{.zip,-setup.exe}
+                 install.sh install.ps1)
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          for file in "${files[@]}"; do
+            test -s "$file"
+            case "$file" in
+              *.zip) unzip -tq "$file" ;;
+              *.tar.gz) tar -tzf "$file" >/dev/null ;;
+            esac
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp scripts/install.sh scripts/install.ps1 assets/
           DOWNLOAD="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           TAG="v$VERSION"

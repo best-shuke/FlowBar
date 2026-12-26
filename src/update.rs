@@ -11,6 +11,8 @@ use std::{
 use uuid::Uuid;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 const STAGING: &str = ".FlowBar-update-";
 /// The installed unit an update replaces, as packed in the release archive.
 #[cfg(target_os = "macos")]
@@ -39,6 +41,9 @@ pub enum Event {
 pub enum Check {
     Current,
     Available(Release),
+    /// The official release page confirms a newer version, but its download
+    /// metadata could not be verified. Never pass this result to stage().
+    PageOnly(String),
     /// Anonymous GitHub requests cannot distinguish private repos from missing releases.
     Unavailable,
 }
@@ -67,11 +72,92 @@ impl Release {
     pub fn version(&self) -> &str {
         self.tag_name.trim_start_matches('v')
     }
+
+    // Only offer installation for the exact platform archive published for this
+    // tag. A partially uploaded release can still be viewed in the browser.
+    fn package(&self) -> Option<(&Asset, &str)> {
+        let version = self.version();
+        let name = asset_name(version);
+        let url = format!("{REPOSITORY}/releases/download/v{version}/{name}");
+        let asset = self.assets.iter().find(|a| a.name == name)?;
+        if self.html_url != release_page(version)
+            || asset.browser_download_url != url
+            || !(1..=MAX_ASSET_BYTES).contains(&asset.size)
+        {
+            return None;
+        }
+        let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+        (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some((asset, digest))
+    }
 }
 
-/// The newest published release when it is newer than this build.
+pub fn release_page(version: &str) -> String {
+    format!("{REPOSITORY}/releases/tag/v{version}")
+}
+
+// Only accept the project's own canonical release tags, not sign-in redirects,
+// intermediate pages, prereleases or a tag from an unrelated repository.
+fn redirected_version(status: u16, location: &[u8]) -> Option<&str> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    stable_version(
+        std::str::from_utf8(location)
+            .ok()?
+            .strip_prefix(&format!("{REPOSITORY}/releases/tag/"))?,
+    )
+}
+
+fn stable_version(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix('v')?;
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || parse_version(version)?.len() != 3
+    {
+        return None;
+    }
+    Some(version)
+}
+
+// Most checks only need the version. Avoid spending anonymous API quota
+// shared by everyone using the same egress IP.
 pub fn check(proxy: Option<u16>) -> Result<Check> {
-    let repository = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/");
+    let page = curl(
+        &format!("{REPOSITORY}/releases/latest"),
+        proxy,
+        &[
+            "--no-location",
+            "--head",
+            "--max-time",
+            "8",
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "--write-out",
+            "%{redirect_url}\n%{http_code}",
+        ],
+    );
+    let version = page
+        .as_ref()
+        .ok()
+        .and_then(|(status, url)| redirected_version(*status, url));
+    check_version(version, || check_api(proxy))
+}
+
+fn check_version(version: Option<&str>, api: impl FnOnce() -> Result<Check>) -> Result<Check> {
+    let Some(version) = version else { return api() };
+    if !newer(version, CURRENT) {
+        return Ok(Check::Current);
+    }
+    match api() {
+        Ok(Check::Available(release)) if !newer(version, release.version()) => {
+            Ok(Check::Available(release))
+        }
+        _ => Ok(Check::PageOnly(version.to_owned())),
+    }
+}
+
+fn check_api(proxy: Option<u16>) -> Result<Check> {
+    let repository = REPOSITORY.trim_start_matches("https://github.com/");
     let (status, body) = curl(
         &format!("https://api.github.com/repos/{repository}/releases/latest"),
         proxy,
@@ -88,24 +174,37 @@ fn parse_check(status: u16, body: &[u8]) -> Result<Check> {
     match status {
         200 => {}
         404 => return Ok(Check::Unavailable),
-        403 | 429 => bail!("GitHub 请求过于频繁，请稍后再试。"),
+        403 if !String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("rate limit") =>
+        {
+            bail!("GitHub 拒绝了检查更新请求（HTTP 403），请检查网络和仓库访问权限。")
+        }
+        403 | 429 => {
+            bail!("GitHub API 请求已达限额，请稍后重试，或访问 {REPOSITORY}/releases/latest。")
+        }
         _ => bail!("GitHub 返回 HTTP {status}"),
     }
     let release: Release = serde_json::from_slice(body).context("GitHub 版本信息无效")?;
     ensure!(
-        parse_version(release.version()).is_some(),
+        stable_version(&release.tag_name).is_some(),
         "无法识别版本号：{}",
         release.tag_name
     );
-    Ok(if newer(release.version(), CURRENT) {
+    Ok(if !newer(release.version(), CURRENT) {
+        Check::Current
+    } else if release.package().is_some() {
         Check::Available(release)
     } else {
-        Check::Current
+        Check::PageOnly(release.version().to_owned())
     })
 }
 
 /// Downloads and verifies the release next to the running bundle, so `install` can swap it in.
 pub fn stage(release: &Release, proxy: Option<u16>) -> Result<PathBuf> {
+    let (asset, expected) = release
+        .package()
+        .context("安装包信息不完整，请重新检查更新。")?;
     let app = bundle()?;
     let parent = app.parent().unwrap();
     // Only one FlowBar runs at a time, so any other staging directory is left from a failed update.
@@ -114,12 +213,6 @@ pub fn stage(release: &Release, proxy: Option<u16>) -> Result<PathBuf> {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    let name = asset_name(release.version());
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == name)
-        .with_context(|| format!("该版本没有适用于本机的安装包（{name}）。"))?;
     let staging = parent.join(format!("{STAGING}{}", Uuid::new_v4()));
     #[cfg_attr(windows, allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
@@ -132,7 +225,7 @@ pub fn stage(release: &Release, proxy: Option<u16>) -> Result<PathBuf> {
         )
     })?;
     let result = (|| {
-        let archive = staging.join(&name);
+        let archive = staging.join(&asset.name);
         let (status, _) = curl(
             &asset.browser_download_url,
             proxy,
@@ -140,7 +233,7 @@ pub fn stage(release: &Release, proxy: Option<u16>) -> Result<PathBuf> {
                 "--output",
                 archive.to_str().context("应用路径编码无效")?,
                 "--max-filesize",
-                "268435456",
+                &asset.size.to_string(),
                 "--speed-limit",
                 "1024",
                 "--speed-time",
@@ -154,16 +247,10 @@ pub fn stage(release: &Release, proxy: Option<u16>) -> Result<PathBuf> {
             fs::metadata(&archive)?.len() == asset.size,
             "安装包大小不符，下载可能不完整。"
         );
-        if let Some(expected) = asset
-            .digest
-            .as_deref()
-            .and_then(|d| d.strip_prefix("sha256:"))
-        {
-            ensure!(
-                sha256(&archive)?.eq_ignore_ascii_case(expected),
-                "安装包校验失败。"
-            );
-        }
+        ensure!(
+            sha256(&archive)?.eq_ignore_ascii_case(expected),
+            "安装包校验失败。"
+        );
         unpack(&archive, &staging)?;
         fs::remove_file(&archive)?;
         verify(&staging.join(BUNDLE), &app, release.version())
@@ -557,12 +644,69 @@ fn newer(candidate: &str, current: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn release_redirect_is_scoped_to_the_repository_and_stable_tags() {
+        let url = release_page(CURRENT);
+        assert_eq!(redirected_version(302, url.as_bytes()), Some(CURRENT));
+        assert_eq!(redirected_version(200, url.as_bytes()), None);
+        for invalid in [
+            format!("{url}-beta.1"),
+            format!("{url}?redirect=other"),
+            format!("{url}/more"),
+            release_page("1..3"),
+            release_page("next"),
+            "https://github.com/another/project/releases/tag/v999.0.0".into(),
+            "https://github.com/login".into(),
+        ] {
+            assert_eq!(redirected_version(302, invalid.as_bytes()), None);
+        }
+    }
+    #[test]
+    fn current_build_uses_no_api_and_a_redirect_alone_never_enables_installation() {
+        for version in [CURRENT, "0.0.1"] {
+            assert!(matches!(
+                check_version(Some(version), || panic!("unexpected API request")).unwrap(),
+                Check::Current
+            ));
+        }
+        for status in [403, 429, 500] {
+            let result = check_version(Some("999.0.0"), || parse_check(status, b"{}")).unwrap();
+            assert!(matches!(result, Check::PageOnly(v) if v == "999.0.0"));
+        }
+        assert!(matches!(
+            check_version(Some("999.0.0"), || Ok(Check::Current)).unwrap(),
+            Check::PageOnly(_)
+        ));
+        let reply = serde_json::to_vec(&release_fixture()).unwrap();
+        let api = || parse_check(200, &reply);
+        assert!(matches!(
+            check_version(None, api).unwrap(),
+            Check::Available(_)
+        ));
+        assert!(matches!(
+            check_version(Some("999.0.0"), api).unwrap(),
+            Check::Available(_)
+        ));
+        assert!(check_version(None, || parse_check(500, b"")).is_err());
+    }
+
+    #[test]
     fn separates_unavailable_update_sources_from_network_and_release_errors() {
         assert!(matches!(
             parse_check(404, b"{} ").unwrap(),
             Check::Unavailable
         ));
-        assert!(parse_check(403, b"{}").is_err());
+        assert!(
+            parse_check(403, b"{}")
+                .unwrap_err()
+                .to_string()
+                .contains("拒绝")
+        );
+        assert!(
+            parse_check(403, br#"{"message":"API rate limit exceeded"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("限额")
+        );
         assert!(parse_check(429, b"{}").is_err());
         assert!(parse_check(500, b"{}").is_err());
         assert!(parse_check(200, b"not json").is_err());
@@ -577,9 +721,50 @@ mod tests {
                 br#"{"tag_name":"v999.0.0","html_url":"https://github.com/x/y"}"#
             )
             .unwrap(),
-            Check::Available(_)
+            Check::PageOnly(_)
         ));
     }
+
+    fn release_fixture() -> serde_json::Value {
+        let version = "999.0.0";
+        let name = asset_name(version);
+        serde_json::json!({
+            "tag_name": format!("v{version}"), "html_url": release_page(version),
+            "assets": [{
+                "name": name, "size": 1234,
+                "browser_download_url": format!("{REPOSITORY}/releases/download/v{version}/{name}"),
+                "digest": format!("sha256:{}", "a".repeat(64)),
+            }]
+        })
+    }
+
+    #[test]
+    fn incomplete_or_mismatched_package_is_never_installable() {
+        use serde_json::json;
+        for (key, value) in [
+            ("name", json!("wrong.zip")),
+            ("digest", json!(null)),
+            ("digest", json!("sha256:abc")),
+            ("digest", json!(format!("sha256:{}", "g".repeat(64)))),
+            ("size", json!(0)),
+            ("size", json!(MAX_ASSET_BYTES + 1)),
+            (
+                "browser_download_url",
+                json!("https://example.org/other.zip"),
+            ),
+        ] {
+            let mut reply = release_fixture();
+            reply["assets"][0][key] = value;
+            assert!(matches!(
+                parse_check(200, &serde_json::to_vec(&reply).unwrap()).unwrap(),
+                Check::PageOnly(_)
+            ));
+        }
+        let mut beta = release_fixture();
+        beta["tag_name"] = json!("v999.0.0-beta.1");
+        assert!(parse_check(200, &serde_json::to_vec(&beta).unwrap()).is_err());
+    }
+
     #[test]
     fn compares_versions() {
         assert!(newer("v0.3.0", "0.2.1"));
