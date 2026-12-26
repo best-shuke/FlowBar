@@ -259,14 +259,16 @@ impl Shell for Linux {
         content.append(&text);
         let entry = gtk::Entry::new();
         entry.set_placeholder_text(Some(placeholder));
-        entry.set_input_purpose(gtk::InputPurpose::Url);
+        if placeholder == "https://" {
+            entry.set_input_purpose(gtk::InputPurpose::Url);
+        }
         entry.set_activates_default(true);
         content.append(&entry);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::End);
         buttons.set_margin_top(6);
         let cancel = gtk::Button::with_label("取消");
-        let accept = gtk::Button::with_label("导入");
+        let accept = gtk::Button::with_label("确定");
         accept.add_css_class("suggested-action");
         buttons.append(&cancel);
         buttons.append(&accept);

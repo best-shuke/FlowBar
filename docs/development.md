@@ -53,7 +53,7 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked -- --test-threads=1
 
-# 代理请求、DIRECT/REJECT、控制接口、配置检查、两个本地 DNS 的节点解析分流
+# 代理请求、DIRECT/REJECT、控制接口、配置检查、两个本地 DNS 和两个模拟代理的独立分流
 python3 scripts/smoke-test.py
 
 # 使用独立临时目录和模拟节点反复启停，检查端口复用、同名策略组隔离、选择恢复、失败清理和会话数量
@@ -109,6 +109,8 @@ CI 会把打包好的 macOS 应用存成 `FlowBar-macos-arm64` 附件，保留 1
 | 文件 | 作用 |
 | --- | --- |
 | `src/config.rs` | 导入 YAML，生成运行配置 |
+| `src/routing.rs` | 生成分流组和规则，静态匹配域名和进程 |
+| `src/ui/plans.rs` | 切换分流方案、维护自定义规则和查询出口 |
 | `src/engine.rs` | 连接流程和管理员授权 |
 | `src/privileged.rs` | macOS 的一次授权后台服务和双向身份验证 |
 | `src/logging.rs` | 有界日志、最近内容保留和子进程输出收集 |

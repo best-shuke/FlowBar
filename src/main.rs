@@ -9,6 +9,7 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod privileged;
 mod process;
+mod routing;
 mod subscription;
 mod supervisor;
 mod ui;
@@ -81,10 +82,17 @@ fn entry() -> Result<()> {
             );
         }
         Some("--render") if arguments.len() >= 3 => {
-            let settings = config::Settings {
+            let mut settings = config::Settings {
                 tun: arguments.iter().any(|s| s == "--tun"),
                 ..config::Settings::default()
             };
+            if arguments[3..].iter().any(|arg| arg == "--enhanced") {
+                settings
+                    .routing
+                    .entry(settings.profile_name.clone())
+                    .or_default()
+                    .mode = routing::Mode::Enhanced;
+            }
             let yaml = config::runtime(
                 &fs::read_to_string(&arguments[1])?,
                 &settings,

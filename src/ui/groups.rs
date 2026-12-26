@@ -16,7 +16,7 @@ impl<'a> GroupMenu<'a> {
         }
     }
 
-    fn route(&self, group: &Group) -> String {
+    pub(super) fn route(&self, group: &Group) -> String {
         let mut path = vec![group.name.as_str()];
         let mut current = group;
         loop {
@@ -61,12 +61,47 @@ impl<'a> GroupMenu<'a> {
         }
     }
 
+    pub(super) fn sections(&self) -> Vec<(&'static str, Vec<&'a Group>)> {
+        let visible = self.ui.groups.iter().filter(|g| !g.hidden);
+        let active = self
+            .ui
+            .settings
+            .routing
+            .get(&self.ui.settings.profile_name)
+            .is_some_and(|plan| plan.mode != crate::routing::Mode::Original);
+        if !active || !visible.clone().any(|g| crate::routing::is_overlay(&g.name)) {
+            return vec![("", visible.collect())];
+        }
+        let mut by_section = HashMap::<_, Vec<_>>::new();
+        for group in visible {
+            by_section
+                .entry(crate::routing::category(&group.name))
+                .or_default()
+                .push(group);
+        }
+        let mut sections = Vec::new();
+        for title in [
+            "通用",
+            "自定义",
+            "AI",
+            "开发与平台",
+            "影音",
+            "社交",
+            "游戏",
+            "地区",
+            "原配置",
+        ] {
+            if let Some(groups) = by_section.remove(title) {
+                sections.push((title, groups));
+            }
+        }
+        sections
+    }
+
     pub(super) fn entries(&self, expanded: bool) -> Vec<Entry> {
-        self.ui
-            .groups
-            .iter()
-            .filter(|g| !g.hidden)
-            .map(|group| Entry::Menu {
+        let mut entries = vec![];
+        for (title, groups) in self.sections() {
+            let headers = groups.into_iter().map(|group| Entry::Menu {
                 title: self.route(group),
                 entries: if expanded {
                     self.choices(group)
@@ -74,8 +109,18 @@ impl<'a> GroupMenu<'a> {
                     Vec::new()
                 },
                 groups: false,
-            })
-            .collect()
+            });
+            if title.is_empty() {
+                entries.extend(headers);
+            } else {
+                entries.push(Entry::Menu {
+                    title: title.into(),
+                    entries: headers.collect(),
+                    groups: false,
+                });
+            }
+        }
+        entries
     }
 
     pub(super) fn choices(&self, group: &Group) -> Vec<Entry> {

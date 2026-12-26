@@ -81,11 +81,15 @@ def cycle(binary, env, data, runtime, proxy, controller, iteration, *, interrupt
         assert len(groups['选择 / 区域']['all']) == 172
         assert groups['选择 / 区域']['now'] == '节点 000', 'shared core cache leaked a previous choice'
         assert all(groups[f'应用 {i}']['now'] == '选择 / 区域' for i in range(42))
-        path = '/proxies/' + urllib.parse.quote('选择 / 区域', safe='')
+        assert groups['FB · ChatGPT']['now'] == 'FB · 默认代理'
+        assert groups['FB · Claude']['now'] == 'FB · 默认代理'
         for i in range(10):
+            group = 'FB · ChatGPT' if i % 2 else '选择 / 区域'
+            path = '/proxies/' + urllib.parse.quote(group, safe='')
             name = f'节点 {(iteration * 10 + i) % 172:03d}'
             api(controller, path, name)
             assert api(controller, path)['now'] == name
+        assert api(controller, '/proxies')['proxies']['FB · Claude']['now'] == 'FB · 默认代理'
         start = time.monotonic()
         if interrupt:
             # Only target this test's own child with this session's unique config path.
@@ -149,10 +153,13 @@ def main():
         source.write_text(json.dumps(profile(), ensure_ascii=False), encoding='utf-8')
         (data / 'settings.json').write_text(json.dumps({
             'profileName': 'stress', 'autoConnect': False, 'autoUpdate': False, 'tun': False,
-            'selections': {'选择 / 区域': '节点 171'}
+            'routing': {'stress': {'mode': 'enhanced', 'rules': [
+                {'kind': 'Process', 'value': 'FlowBarTest', 'target': '工作'}]}},
+            'selections': {'选择 / 区域': '节点 171', 'FB · ChatGPT': '节点 038',
+                           'FB · 自定 · 工作': '节点 039'}
         }), encoding='utf-8')
         target = data / 'runtime.yaml'
-        subprocess.run([args.binary, '--render', source, target], check=True, env=env)
+        subprocess.run([args.binary, '--render', source, target, '--enhanced'], check=True, env=env)
         proxy, controller = ports()
         runtime = target.read_text(encoding='utf-8').replace('mixed-port: 17890', f'mixed-port: {proxy}')
         runtime = runtime.replace('127.0.0.1:19090', f'127.0.0.1:{controller}')
@@ -164,7 +171,7 @@ def main():
         sessions = list((data / 'Sessions').iterdir())
         assert len(sessions) <= 5 and not any((s / 'config.yaml').exists() for s in sessions)
         assert all(json.loads((s / 'status.json').read_text())['state'] == 'stopped' for s in sessions)
-        print('PASS 172 nodes, 43 nested groups, 3491 rules, clean shutdown and session pruning')
+        print('PASS enhanced plan over 172 nodes, 43 base groups, 3491 base rules, clean shutdown and session pruning')
         failed_start(args.binary, env, data, runtime, 'cancel')
         failed_start(args.binary, env, data, runtime, 'bad core config')
         with socket.socket() as occupied:

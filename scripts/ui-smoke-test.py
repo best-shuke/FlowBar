@@ -65,6 +65,7 @@ with tempfile.TemporaryDirectory(prefix='flowbar-ui-') as temp:
     for sock in sockets:
         sock.close()
     settings = {'profileName': '本地界面测试', 'tun': False, 'autoConnect': False,
+                'routing': {'本地界面测试': {'mode': 'enhanced'}},
                 'proxyPort': ports[0], 'controllerPort': ports[1], 'dnsPort': ports[2]}
     (data / 'settings.json').write_text(json.dumps(settings), encoding='utf-8')
     # The single profile of FlowBar 0.5, which becomes the first of two profiles.

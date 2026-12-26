@@ -5,6 +5,7 @@
 mod groups;
 #[cfg(not(target_os = "macos"))]
 mod icon;
+mod plans;
 use groups::GroupMenu;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -90,6 +91,7 @@ pub enum Action {
     InstallUpdate,
     AutoUpdate,
     Mode(String),
+    Routing(plans::Command),
     Select(String, String),
     /// Makes another imported profile active.
     Profile(String),
@@ -529,6 +531,7 @@ impl App {
                 updated.save()?;
                 self.ui.borrow_mut().settings = updated;
             }
+            Action::Routing(command) => self.routing(shell, command)?,
             Action::Mode(mode) => {
                 ensure!(self.ui.borrow().menu_enabled(), "连接正在处理中。");
                 let run = self.ui.borrow().run.clone();
@@ -654,7 +657,7 @@ impl App {
         let name = self.ui.borrow().settings.profile_name.clone();
         let choice = shell.alert(
             &format!("删除配置「{name}」？"),
-            "只删除 FlowBar 保存的副本，原来的 YAML 文件不受影响。",
+            "将删除 FlowBar 保存的副本、分流方案和节点选择。原来的 YAML 文件不受影响。",
             &["删除", "取消"],
         );
         if choice != 0 {
@@ -1651,6 +1654,9 @@ impl App {
         if ui.phase == Phase::Running {
             entries.insert(4, item("重新连接", Some(Action::Reconnect), enabled, None));
         }
+        if active {
+            entries.push(plans::menu(&ui));
+        }
         if ui.groups.iter().any(|g| !g.hidden) {
             entries.push(Entry::Menu {
                 title: "策略组与节点".into(),
@@ -1948,6 +1954,8 @@ mod tests {
     /// A front end that records alerts and answers them from a script.
     #[derive(Default)]
     struct Mock {
+        inputs: RefCell<VecDeque<String>>,
+        messages: RefCell<Vec<String>>,
         answers: RefCell<VecDeque<usize>>,
         alerts: RefCell<Vec<String>>,
     }
@@ -1965,9 +1973,10 @@ mod tests {
             None
         }
         fn ask_text(&self, _: &str, _: &str, _: &str) -> Option<String> {
-            None
+            self.inputs.borrow_mut().pop_front()
         }
-        fn alert(&self, title: &str, _message: &str, buttons: &[&str]) -> usize {
+        fn alert(&self, title: &str, message: &str, buttons: &[&str]) -> usize {
+            self.messages.borrow_mut().push(message.into());
             self.alerts.borrow_mut().push(title.into());
             self.answers
                 .borrow_mut()
@@ -2226,6 +2235,71 @@ mod tests {
     }
 
     #[test]
+    fn routing_actions_are_confirmed_per_profile_and_do_not_change_the_yaml() {
+        use crate::routing::{Kind, Mode};
+        use plans::Command;
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let source = profile(&["HK01", "JP01"]);
+        for profile in ["one", "two"] {
+            config::store_profile(profile, &source).unwrap();
+        }
+        Settings {
+            profile_name: "one".into(),
+            ..Settings::default()
+        }
+        .save()
+        .unwrap();
+        let app = App::new(|| {});
+        let shell = Mock::default();
+        let edit = |cmd, inputs: &[&str]| {
+            shell
+                .inputs
+                .borrow_mut()
+                .extend(inputs.iter().map(|s| s.to_string()));
+            shell.answers.borrow_mut().push_back(0);
+            app.act(&shell, Action::Routing(cmd)).unwrap();
+        };
+        // A closed dialog must not trigger a save or restart.
+        app.act(&shell, Action::Routing(Command::Set(Mode::Enhanced)))
+            .unwrap();
+        assert!(Settings::load().routing.is_empty());
+        edit(Command::Add(Kind::Suffix), &["example.com", "工作"]);
+        assert_eq!(Settings::load().routing["one"].mode, Mode::Custom);
+        edit(Command::Add(Kind::Domain), &["api.example.com", "DIRECT"]);
+        edit(Command::Retarget(0), &["测试"]);
+        edit(Command::First(1), &[]);
+        edit(Command::Set(Mode::Enhanced), &[]);
+        let original = Settings::load().routing["one"].clone();
+        assert_eq!(original.rules[0].target, "工作");
+        assert_eq!(original.rules[1].target, "测试");
+        shell
+            .inputs
+            .borrow_mut()
+            .push_back("https://api.example.com/?private".into());
+        app.act(&shell, Action::Routing(Command::Preview)).unwrap();
+        let message = shell.messages.borrow().last().unwrap().clone();
+        assert!(message.contains("FB · 自定 · 工作") && !message.contains("private"));
+        app.act(&shell, Action::Profile("two".into())).unwrap();
+        assert!(!Settings::load().routing.contains_key("two"));
+        edit(Command::Copy("one".into()), &[]);
+        assert_eq!(Settings::load().routing["two"], original);
+        edit(Command::Delete(0), &[]);
+        assert_eq!(Settings::load().routing["two"].rules.len(), 1);
+        assert_eq!(Settings::load().routing["one"], original);
+        shell.answers.borrow_mut().push_back(0);
+        app.act(&shell, Action::RemoveProfile).unwrap();
+        assert!(!Settings::load().routing.contains_key("two"));
+        edit(Command::Set(Mode::Original), &[]);
+        assert_eq!(Settings::load().routing["one"].rules, original.rules);
+        assert_eq!(
+            fs::read_to_string(config::profile_path("one")).unwrap(),
+            source
+        );
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+    }
+
+    #[test]
     fn imports_and_updates_subscriptions() {
         let temporary = tempfile::tempdir().unwrap();
         config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temporary.path().into()));
@@ -2283,6 +2357,19 @@ mod tests {
         assert!(titles.contains(&("更新订阅", Some(Action::UpdateSubscriptions))));
         assert!(titles.contains(&("订阅 刚刚更新", None)));
 
+        shell
+            .inputs
+            .borrow_mut()
+            .extend(["example.com".into(), "工作".into()]);
+        shell.answers.borrow_mut().push_back(0);
+        app.act(
+            &shell,
+            Action::Routing(plans::Command::Add(crate::routing::Kind::Suffix)),
+        )
+        .unwrap();
+        shell.take_alerts();
+        let local_plan = Settings::load().routing["zgo-or"].clone();
+
         // Another link with the same file name asks, and can be kept as a second profile.
         shell.answers.borrow_mut().push_back(1);
         imported(
@@ -2337,6 +2424,7 @@ mod tests {
         assert!(shell.take_alerts().is_empty());
         assert_eq!(saved("zgo-or"), profile(&["a", "c"]));
         assert_eq!(app.ui.borrow().settings.selections["proxy"], "a");
+        assert_eq!(Settings::load().routing["zgo-or"], local_plan);
         assert_eq!(
             app.ui.borrow().settings.subscriptions["zgo-or"]
                 .etag

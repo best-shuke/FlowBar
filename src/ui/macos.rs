@@ -54,11 +54,21 @@ struct Window {
     logs: Retained<NSButton>,
     start: Retained<NSButton>,
 }
+type Sections = Vec<(&'static str, Vec<String>)>;
+
+fn section_menu(root: &Retained<NSMenu>, index: usize, title: &str) -> Option<Retained<NSMenu>> {
+    if title.is_empty() {
+        Some(root.clone())
+    } else {
+        root.itemAtIndex(index as isize)?.submenu()
+    }
+}
+
 #[derive(Default)]
 struct Mac {
     status_item: Option<Retained<NSStatusItem>>,
     /// The group list, with names in display order. Node menus are filled on demand.
-    groups_menu: Option<(Retained<NSMenu>, Vec<String>)>,
+    groups_menu: Option<(Retained<NSMenu>, Sections)>,
     open_group: Option<String>,
     window: Option<Window>,
     menu_probe: Option<MenuProbe>,
@@ -261,11 +271,15 @@ impl Shell for Delegate {
         let headers = GroupMenu::new(&self.ivars().app.ui.borrow()).entries(false);
         self.add_entries(&groups_menu, headers, &mut None);
         let groups = self.visible_names();
-        let index = groups.iter().position(|name| name == group).unwrap();
-        let menu = groups_menu
-            .itemAtIndex(index as isize)
-            .unwrap()
-            .submenu()
+        let menu = groups
+            .iter()
+            .enumerate()
+            .find_map(|(index, (title, names))| {
+                let row = names.iter().position(|name| name == group)?;
+                section_menu(&groups_menu, index, title)?
+                    .itemAtIndex(row as isize)?
+                    .submenu()
+            })
             .unwrap();
         self.ivars().mac.borrow_mut().groups_menu = Some((groups_menu, groups));
         assert_eq!(menu.numberOfItems(), 0, "an unopened group was populated");
@@ -596,7 +610,7 @@ impl Shell for Delegate {
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(title));
         alert.setInformativeText(&NSString::from_str(message));
-        alert.addButtonWithTitle(&NSString::from_str("导入"));
+        alert.addButtonWithTitle(&NSString::from_str("确定"));
         alert.addButtonWithTitle(&NSString::from_str("取消"));
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(mtm),
@@ -636,8 +650,8 @@ impl Shell for Delegate {
         let names = self.visible_names();
         let ui = self.ivars().app.ui.borrow();
         let model = GroupMenu::new(&ui);
-        let headers = model.entries(false);
         if shown != names {
+            let headers = model.entries(false);
             menu.removeAllItems();
             self.add_entries(&menu, headers, &mut None);
             self.ivars().mac.borrow_mut().groups_menu = Some((menu, names));
@@ -645,17 +659,20 @@ impl Shell for Delegate {
         }
         // Closed submenus refresh on their next menuNeedsUpdate callback.
         let open = self.ivars().mac.borrow().open_group.clone();
-        for (index, entry) in headers.into_iter().enumerate() {
-            let (Some(item), Entry::Menu { title, .. }) = (menu.itemAtIndex(index as isize), entry)
-            else {
+        for (index, (title, groups)) in model.sections().into_iter().enumerate() {
+            let Some(parent) = section_menu(&menu, index, title) else {
                 continue;
             };
-            item.setTitle(&NSString::from_str(&title));
-            if open.as_ref() != Some(&names[index]) {
-                continue;
-            }
-            if let Some(submenu) = item.submenu().filter(|menu| menu.numberOfItems() > 0) {
-                self.fill_choices(&submenu, &names[index]);
+            for (row, group) in groups.into_iter().enumerate() {
+                let Some(item) = parent.itemAtIndex(row as isize) else {
+                    continue;
+                };
+                item.setTitle(&NSString::from_str(&model.route(group)));
+                if open.as_ref() == Some(&group.name) {
+                    if let Some(submenu) = item.submenu().filter(|menu| menu.numberOfItems() > 0) {
+                        self.fill_choices(&submenu, &group.name);
+                    }
+                }
             }
         }
     }
@@ -716,15 +733,11 @@ impl Delegate {
         let mac = self.ivars().mac.borrow();
         mac.window.as_ref().map(|w| w.native.clone())
     }
-    fn visible_names(&self) -> Vec<String> {
-        self.ivars()
-            .app
-            .ui
-            .borrow()
-            .groups
-            .iter()
-            .filter(|g| !g.hidden)
-            .map(|group| group.name.clone())
+    fn visible_names(&self) -> Sections {
+        GroupMenu::new(&self.ivars().app.ui.borrow())
+            .sections()
+            .into_iter()
+            .map(|(title, groups)| (title, groups.into_iter().map(|g| g.name.clone()).collect()))
             .collect()
     }
 
@@ -742,9 +755,15 @@ impl Delegate {
 
     fn group_for_menu(&self, menu: &NSMenu) -> Option<String> {
         let mac = self.ivars().mac.borrow();
-        let (parent, names) = mac.groups_menu.as_ref()?;
-        let index = usize::try_from(parent.indexOfItemWithSubmenu(Some(menu))).ok()?;
-        names.get(index).cloned()
+        let (root, sections) = mac.groups_menu.as_ref()?;
+        sections
+            .iter()
+            .enumerate()
+            .find_map(|(index, (title, names))| {
+                let parent = section_menu(root, index, title)?;
+                let row = usize::try_from(parent.indexOfItemWithSubmenu(Some(menu))).ok()?;
+                names.get(row).cloned()
+            })
     }
 
     fn fill_choices(&self, menu: &NSMenu, name: &str) {

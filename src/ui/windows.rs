@@ -1274,7 +1274,7 @@ fn prompt_template(title: &str, message: &str) -> Vec<u32> {
             [146, 74, 50, 14],
             IDOK,
             BUTTON,
-            "导入",
+            "确定",
         ),
         (
             WS_TABSTOP | BS_PUSHBUTTON as u32,

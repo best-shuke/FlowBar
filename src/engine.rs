@@ -47,6 +47,7 @@ pub struct Run {
     pub(crate) command_pid: AtomicU32,
     /// The groups of the profile copy this connection loaded, in profile order.
     order: OnceLock<Vec<String>>,
+    pub rules: OnceLock<Vec<String>>,
     worker: OnceLock<thread::Thread>,
 }
 impl Run {
@@ -126,6 +127,7 @@ pub fn start(settings: Settings, emit: Emit) -> Result<Arc<Run>> {
         cancelled: AtomicBool::new(false),
         command_pid: AtomicU32::new(0),
         order: OnceLock::new(),
+        rules: OnceLock::new(),
         worker: OnceLock::new(),
     });
     run.diagnostic(format!("session={} FlowBar={} os={} arch={} tun={} ipv6={} mode={} proxy_port={} controller_port={} dns_port={}", run.id, env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, run.settings.tun, run.settings.ipv6, run.settings.mode, run.settings.proxy_port, run.settings.controller_port, run.settings.dns_port));
@@ -200,9 +202,11 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         yaml: runtime,
         groups,
         provider_groups,
+        rules,
         notes,
     } = config::render(&yaml, &run.settings, &run.api.secret)?;
     let _ = run.order.set(groups);
+    let _ = run.rules.set(rules);
     for note in &notes {
         run.diagnostic(format!("profile repaired: {note}"));
     }
@@ -372,7 +376,10 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         }
         if !selectable(&groups, group, choice) {
             // A temporarily unavailable provider must not erase a preference.
-            if !groups.is_empty() && !provider_groups.contains(group) {
+            if !groups.is_empty()
+                && !provider_groups.contains(group)
+                && !crate::routing::is_overlay(group)
+            {
                 obsolete.push(group.clone());
             }
             run.diagnostic(format!(
@@ -693,6 +700,7 @@ mod validation_tests {
             cancelled: AtomicBool::new(false),
             command_pid: AtomicU32::new(0),
             order: OnceLock::new(),
+            rules: OnceLock::new(),
             worker: OnceLock::new(),
         };
         assert!(!run.core_ended());

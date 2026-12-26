@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,8 +50,9 @@ def api(path, method='GET', body=None, authorized=True):
     conn.close()
     return response.status, json.loads(payload) if payload else {}
 
-def render(source, target, tun=False):
-    subprocess.run([str(GUI), '--render', str(source), str(target)] + (['--tun'] if tun else []),
+def render(source, target, tun=False, enhanced=False):
+    subprocess.run([str(GUI), '--render', str(source), str(target)] + (['--tun'] if tun else [])
+                   + (['--enhanced'] if enhanced else []),
                    check=True, capture_output=True)
     # --render uses the application's default ports; isolate each test instance.
     text = target.read_text(encoding='utf-8')
@@ -160,7 +162,7 @@ dns:
 rules: ['MATCH,REJECT']
 ''', encoding='utf-8')
             runtime = temp / 'dns-routing-runtime.yaml'
-            render(fixture, runtime)
+            render(fixture, runtime, enhanced=True)
             text = runtime.read_text(encoding='utf-8')
             assert text.count('- system') == 2
             text = text.replace('- system', f'- 127.0.0.1:{ordinary.server_address[1]}')
@@ -185,6 +187,56 @@ rules: ['MATCH,REJECT']
     print('PASS real mihomo routed MESL and unrelated proxy lookups to separate local DNS servers')
 
 
+def check_routing(temp):
+    class Exit(MockProxy):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.server.exit_name)
+
+    with (http.server.ThreadingHTTPServer(('127.0.0.1', 0), Exit) as hk,
+          http.server.ThreadingHTTPServer(('127.0.0.1', 0), Exit) as jp):
+        for server, name in ((hk, b'HK'), (jp, b'JP')):
+            server.exit_name = name
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        fixture = temp / 'routing-source.yaml'
+        fixture.write_text(f'''proxies:
+  - {{name: HK01, type: http, server: 127.0.0.1, port: {hk.server_port}}}
+  - {{name: JP02, type: http, server: 127.0.0.1, port: {jp.server_port}}}
+proxy-groups:
+  - {{name: 节点选择, type: select, proxies: [HK01, JP02]}}
+rules: ['DOMAIN,original.invalid,JP02', 'MATCH,节点选择']
+''', encoding='utf-8')
+        runtime = temp / 'routing-runtime.yaml'
+        render(fixture, runtime, enhanced=True)
+        validate(runtime, temp)
+        with (temp / 'routing.log').open('wb') as log:
+            process = launch(runtime, temp, log)
+            try:
+                def choose(service, node):
+                    path = '/proxies/' + urllib.parse.quote('FB · ' + service, safe='')
+                    assert api(path, 'PUT', {'name': node})[0] == 204
+
+                choose('ChatGPT', 'FB · 地区 · 日本')
+                choose('Gemini', 'JP02')
+                choose('YouTube', 'JP02')
+                for host, expected in [('api.openai.com', b'JP'), ('api.anthropic.com', b'HK'),
+                                       ('gemini.google.com', b'JP'), ('google.com', b'HK'),
+                                       ('youtubei.googleapis.com', b'JP'), ('original.invalid', b'JP'),
+                                       ('other.invalid', b'HK'), ('doubleclick.net', b'HK')]:
+                    result = first_request('http://' + host + '/probe')
+                    assert result == (200, expected), (host, result)
+                choose('ChatGPT', 'HK01')
+                assert first_request('http://chatgpt.com/probe') == (200, b'HK')
+                assert first_request('http://youtube.com/probe') == (200, b'JP')
+            finally:
+                process.terminate()
+                process.wait(timeout=8)
+                hk.shutdown()
+                jp.shutdown()
+    print('PASS enhanced routing: independent services, regional selectors, PASS and original fallback')
+
+
 def check_provider_groups(temp):
     # A hidden, filtered child stays selectable inside a visible parent.
     nodes = [dict(name=name, type='socks5', server='127.0.0.1', port=9)
@@ -201,11 +253,12 @@ proxy-groups:
 rules: ['MATCH,REJECT']
 ''', encoding='utf-8')
     runtime = temp / 'provider-runtime.yaml'
-    render(fixture, runtime)
+    render(fixture, runtime, enhanced=True)
     with (temp / 'provider.log').open('wb') as log:
         process = launch(runtime, temp, log)
         try:
             groups = api('/proxies')[1]['proxies']
+            assert {'JP1', 'JP2', 'HK1'} <= set(groups['FB · ChatGPT']['all'])
             assert groups['region']['hidden'] and groups['region']['all'] == ['JP1', 'JP2']
             assert groups['other']['all'] == ['HK1']
             assert api('/proxies/region', 'PUT', {'name': 'JP2'})[0] == 204
@@ -279,6 +332,7 @@ rules: ['MATCH,node']
             assert json.loads((session / 'status.json').read_text())['state'] == 'failed'
             assert str(PROXY_PORT) in (session / 'core.log').read_text(encoding='utf-8')
         print('PASS supervisor rejects a proxy port already in use')
+    check_routing(temp)
     # The active imported profile; FlowBar 0.5 and earlier kept a single profile.yaml.
     try:
         name = json.loads((HOME / 'settings.json').read_text(encoding='utf-8'))['profileName']
@@ -306,7 +360,6 @@ rules: ['MATCH,node']
                 proxies = api('/proxies')[1]['proxies']
                 name, group = next((name, value) for name, value in proxies.items()
                                    if value.get('type') == 'Selector' and len(value.get('all', [])) > 1)
-                import urllib.parse
                 path = '/proxies/' + urllib.parse.quote(name, safe='')
                 choice = next(value for value in group['all'] if value != group.get('now'))
                 assert api(path, 'PUT', {'name': choice})[0] == 204

@@ -25,7 +25,7 @@ const TUN_DEVICE: &str = "FlowBar";
 /// Proxy types the bundled mihomo cannot load: rill's XPro, which FlowBar 0.5 to 0.8 ran.
 const UNSUPPORTED_PROXY_TYPES: &[&str] = &["xpro"];
 /// Policies mihomo defines itself, which groups and rules may name.
-const BUILTIN_POLICIES: &[&str] = &[
+pub(crate) const BUILTIN_POLICIES: &[&str] = &[
     "DIRECT",
     "REJECT",
     "REJECT-DROP",
@@ -74,6 +74,8 @@ pub struct Settings {
     pub profile_selections: BTreeMap<String, BTreeMap<String, String>>,
     /// The links of profiles imported from a subscription, by profile name.
     pub subscriptions: BTreeMap<String, Subscription>,
+    /// Per-profile overrides. Neither file imports nor subscription refreshes own them.
+    pub routing: BTreeMap<String, crate::routing::Plan>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -90,6 +92,7 @@ impl Default for Settings {
             selections: BTreeMap::new(),
             profile_selections: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
+            routing: BTreeMap::new(),
         }
     }
 }
@@ -157,6 +160,7 @@ impl Settings {
         next.selections.clear();
         next.profile_selections.remove(&self.profile_name);
         next.subscriptions.remove(&self.profile_name);
+        next.routing.remove(&self.profile_name);
         let name = profiles()
             .into_iter()
             .find(|name| name != &self.profile_name)
@@ -509,6 +513,7 @@ pub fn runtime(yaml: &str, settings: &Settings, secret: &str) -> Result<String> 
 }
 /// A runtime config and what FlowBar changed in the profile to make the core load it.
 pub struct Runtime {
+    pub rules: Vec<String>,
     pub groups: Vec<String>,
     pub provider_groups: std::collections::HashSet<String>,
     pub yaml: String,
@@ -546,6 +551,18 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
             .is_none_or(|key| !key.ends_with("-server") && !key.ends_with("-config"))
     });
     let mut notes = repair(map);
+    if let Some(plan) = settings.routing.get(&settings.profile_name) {
+        crate::routing::apply(map, plan)?;
+    }
+    // Keep the logical rules of this session, before endpoint-specific TUN guards.
+    let rules = map
+        .get("rules")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     // mihomo stores choices by group name in the shared data directory.
     // FlowBar already restores them per profile, including the GLOBAL selector.
     set(section(map, "profile")?, "store-selected", false);
@@ -638,6 +655,7 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         provider_groups.insert("GLOBAL".into());
     }
     Ok(Runtime {
+        rules,
         provider_groups,
         groups: group_names(&root),
         yaml: serde_yaml_ng::to_string(&root)?,
