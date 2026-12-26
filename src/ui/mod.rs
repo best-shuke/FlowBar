@@ -2,8 +2,10 @@
 //! a Win32 tray app on Windows and a GTK app with a StatusNotifierItem on Linux. Each front
 //! end implements [`Shell`] and forwards its menu and window actions to [`App`].
 
+mod groups;
 #[cfg(not(target_os = "macos"))]
 mod icon;
+use groups::GroupMenu;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -29,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -67,6 +69,7 @@ pub enum Update {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     Connect,
+    Reconnect,
     Settings,
     Import,
     /// Asks whether to import a file or a subscription link, for the settings window.
@@ -204,6 +207,12 @@ pub trait Shell {
     fn quit(&self);
 }
 
+struct DelayTest {
+    group: String,
+    revision: u64,
+    members: std::collections::HashSet<String>,
+}
+
 pub struct Ui {
     pub settings: Settings,
     pub phase: Phase,
@@ -213,12 +222,12 @@ pub struct Ui {
     pub profiles: Vec<String>,
     /// Latencies from the last tests, in milliseconds; `None` for a node that failed.
     pub delays: HashMap<String, Option<u16>>,
-    /// Groups whose latency test is running.
-    testing: HashSet<String>,
+    /// Only one group test at a time: several groups can share hundreds of nodes.
+    testing: Option<DelayTest>,
     /// A new subscription link is downloading.
     subscribing: bool,
     /// Profiles whose subscription is downloading.
-    updating: HashSet<String>,
+    updating: HashMap<String, uuid::Uuid>,
     /// The active profile's subscription brought a new copy that the running connection
     /// does not use yet.
     stale: bool,
@@ -229,6 +238,8 @@ pub struct Ui {
     /// Profile counts, parsed when the settings window opens and after an import, not on every render.
     summary: Option<String>,
     refreshing: bool,
+    /// Discard a refresh that started before a successful selection or latency test.
+    group_revision: u64,
     pub operation: bool,
     update: Update,
     /// Version an automatic check has already offered in this launch.
@@ -241,13 +252,67 @@ impl Ui {
     fn menu_enabled(&self) -> bool {
         !matches!(self.phase, Phase::Starting | Phase::Stopping) && !self.operation
     }
+    fn connection_button(&self) -> (&'static str, bool) {
+        match self.phase {
+            Phase::Starting => ("取消连接", true),
+            Phase::Stopping => ("正在停止…", false),
+            Phase::Running => ("停止连接", !self.operation),
+            _ => (
+                "启动连接",
+                !self.subscribing && self.profiles.contains(&self.settings.profile_name),
+            ),
+        }
+    }
+
+    fn replace_groups(&mut self, groups: Vec<Group>) {
+        self.group_revision += 1;
+        // Provider updates may remove nodes, or change the exit behind a group.
+        let members: std::collections::HashSet<_> =
+            groups.iter().flat_map(|g| &g.choices).collect();
+        self.delays.retain(|name, _| members.contains(name));
+        for group in self.groups.iter().chain(&groups) {
+            self.delays.remove(&group.name);
+        }
+        self.groups = groups;
+    }
+
+    fn record_delays(&mut self, test: DelayTest, delays: std::collections::BTreeMap<String, u16>) {
+        let selection_changed = test.revision != self.group_revision;
+        let Some(target) = self.groups.iter().find(|g| g.name == test.group) else {
+            return;
+        };
+        for choice in &target.choices {
+            if !test.members.contains(choice)
+                || (selection_changed && self.groups.iter().any(|g| &g.name == choice))
+            {
+                continue;
+            }
+            self.delays
+                .insert(choice.clone(), delays.get(choice).copied());
+        }
+    }
+
+    fn selection_changed(&mut self, group: String, choice: String) {
+        self.group_revision += 1;
+        self.operation = false;
+        if let Some(item) = self.groups.iter_mut().find(|g| g.name == group) {
+            item.current.clone_from(&choice);
+        }
+        self.settings.selections.insert(group, choice);
+        // A selector can be an option in any number of parent groups. Their old
+        // measurements may now describe a different exit. Keep node measurements.
+        for item in &self.groups {
+            self.delays.remove(&item.name);
+        }
+    }
+
     /// Forgets the state of a connection that has ended.
     fn end_run(&mut self) {
         self.log = self.run.as_ref().map(|r| r.log());
         self.run = None;
         self.groups.clear();
         self.delays.clear();
-        self.testing.clear();
+        self.testing = None;
         self.refreshing = false;
         self.operation = false;
         self.stale = false;
@@ -262,15 +327,16 @@ impl Default for Ui {
             groups: vec![],
             profiles: config::profiles(),
             delays: HashMap::new(),
-            testing: HashSet::new(),
+            testing: None,
             subscribing: false,
-            updating: HashSet::new(),
+            updating: HashMap::new(),
             stale: false,
             reconnect: false,
             run: None,
             log: None,
             summary: None,
             refreshing: false,
+            group_revision: 0,
             operation: false,
             update: Update::Idle,
             announced: None,
@@ -281,6 +347,7 @@ impl Default for Ui {
 }
 
 pub struct App {
+    summaries: RefCell<HashMap<String, (ProfileStamp, config::Summary)>>,
     pub ui: RefCell<Ui>,
     receiver: mpsc::Receiver<Event>,
     pub emit: Emit,
@@ -300,6 +367,7 @@ impl App {
         });
         Self {
             ui: RefCell::new(Ui::default()),
+            summaries: RefCell::default(),
             receiver,
             emit,
             committing: Cell::new(false),
@@ -321,6 +389,9 @@ impl App {
                 self.act(shell, Action::Tun)?;
                 self.act(shell, Action::Tun)?;
                 ensure!(!self.ui.borrow().settings.tun, "UI 测试必须保持 TUN 关闭");
+                self.connect(shell)?;
+                // Cancel before the UI can receive Ready, then start a new session.
+                self.ui.borrow_mut().reconnect = true;
                 self.connect(shell)
             })();
             if let Err(error) = check {
@@ -343,7 +414,11 @@ impl App {
             shell.schedule_updates();
         }
         let auto_connect = self.ui.borrow().settings.auto_connect;
-        if auto_connect && !arguments.iter().any(|a| a == "--no-autoconnect") {
+        if auto_connect
+            && snapshot.is_none()
+            && self.ui.borrow().connection_button().1
+            && !arguments.iter().any(|a| a == "--no-autoconnect")
+        {
             if let Err(error) = self.connect(shell) {
                 self.error(shell, &error.to_string());
             }
@@ -362,7 +437,12 @@ impl App {
     pub fn load_summary(&self) {
         let mut ui = self.ui.borrow_mut();
         ui.profiles = config::profiles();
-        ui.summary = profile_summary(&ui.settings.profile_name);
+        self.summaries
+            .borrow_mut()
+            .retain(|name, _| ui.profiles.contains(name));
+        ui.summary = self
+            .profile_summary(&ui.settings.profile_name)
+            .map(|s| s.to_string());
     }
     /// Whether the settings window should overwrite its port fields even while one is being
     /// edited, after a failed save. Only that window's render may take it.
@@ -384,6 +464,12 @@ impl App {
     pub fn act(&self, shell: &dyn Shell, action: Action) -> Result<()> {
         match action {
             Action::Connect => self.connect(shell)?,
+            Action::Reconnect => {
+                if self.ui.borrow().phase == Phase::Running {
+                    self.ui.borrow_mut().reconnect = true;
+                    self.connect(shell)?;
+                }
+            }
             Action::Settings => shell.show_settings(),
             Action::Import => self.import(shell)?,
             Action::ImportChoice => {
@@ -430,6 +516,9 @@ impl App {
                 }
             }
             Action::Tun | Action::Ipv6 | Action::Auto | Action::AutoUpdate => {
+                if matches!(action, Action::Tun | Action::Ipv6) {
+                    ensure!(self.stopped(), "请先停止连接，再修改网络设置。");
+                }
                 let mut updated = self.ui.borrow().settings.clone();
                 match action {
                     Action::Tun => updated.tun = !updated.tun,
@@ -441,6 +530,7 @@ impl App {
                 self.ui.borrow_mut().settings = updated;
             }
             Action::Mode(mode) => {
+                ensure!(self.ui.borrow().menu_enabled(), "连接正在处理中。");
                 let run = self.ui.borrow().run.clone();
                 if let Some(run) = run {
                     let emit = self.emit.clone();
@@ -451,7 +541,7 @@ impl App {
                             .request("PATCH", "/configs", Some(json!({"mode":mode})))
                         {
                             Ok(_) => emit(Event::Mode(run.id.clone(), mode)),
-                            Err(e) => emit(Event::Error(e.to_string())),
+                            Err(e) => emit(Event::Error(run.id.clone(), e.to_string())),
                         }
                     });
                 } else {
@@ -462,18 +552,22 @@ impl App {
                 }
             }
             Action::Select(group, choice) => {
+                {
+                    let ui = self.ui.borrow();
+                    if !ui.menu_enabled()
+                        || ui.phase != Phase::Running
+                        || !engine::selectable(&ui.groups, &group, &choice)
+                    {
+                        return Ok(());
+                    }
+                }
                 let run = self.ui.borrow().run.clone();
                 if let Some(run) = run {
                     let emit = self.emit.clone();
                     self.ui.borrow_mut().operation = true;
                     thread::spawn(move || match run.api.select(&group, &choice) {
-                        Ok(()) => emit(Event::Selection(
-                            run.id.clone(),
-                            group,
-                            choice,
-                            run.api.groups(&run.group_order()).unwrap_or_default(),
-                        )),
-                        Err(error) => emit(Event::Error(error.to_string())),
+                        Ok(()) => emit(Event::Selection(run.id.clone(), group, choice)),
+                        Err(error) => emit(Event::Error(run.id.clone(), error.to_string())),
                     });
                 }
             }
@@ -484,8 +578,18 @@ impl App {
                     let mut ui = self.ui.borrow_mut();
                     match ui.run.clone() {
                         Some(run)
-                            if ui.phase == Phase::Running && ui.testing.insert(group.clone()) =>
+                            if ui.phase == Phase::Running
+                                && ui.menu_enabled()
+                                && ui.testing.is_none() =>
                         {
+                            let Some(target) = ui.groups.iter().find(|g| g.name == group) else {
+                                return Ok(());
+                            };
+                            ui.testing = Some(DelayTest {
+                                group: group.clone(),
+                                revision: ui.group_revision,
+                                members: target.choices.iter().cloned().collect(),
+                            });
                             Some(run)
                         }
                         _ => None,
@@ -497,13 +601,20 @@ impl App {
                     thread::spawn(move || {
                         let started = std::time::Instant::now();
                         run.diagnostic(format!("latency test started: group={group:?}"));
-                        let delays = run.api.group_delay(&group).map_err(|e| e.to_string());
+                        let local;
+                        let url = if std::env::args().any(|arg| arg == "--ui-smoke") {
+                            local = format!("http://127.0.0.1:{}/version", run.api.port);
+                            &local
+                        } else {
+                            crate::api::DELAY_URL
+                        };
+                        let delays = run.api.group_delay(&group, url).map_err(|e| e.to_string());
+                        let result = delays.as_ref().map(|values| values.len());
                         run.diagnostic(format!(
-                            "latency test finished in {} ms: group={group:?} result={delays:?}",
+                            "latency test finished in {} ms: group={group:?} passed={result:?}",
                             started.elapsed().as_millis()
                         ));
-                        let groups = run.api.groups(&run.group_order()).unwrap_or_default();
-                        emit(Event::Delays(run.id.clone(), group, delays, groups));
+                        emit(Event::Delays(run.id.clone(), group, delays));
                     });
                 }
             }
@@ -521,12 +632,15 @@ impl App {
             }
             ui.phase == Phase::Running
         };
+        let summary = self
+            .profile_summary(name)
+            .context("配置已删除或内容无效，已保留当前连接。")?;
         let mut settings = self.ui.borrow().settings.clone();
         settings.switch_profile(name);
         settings.save()?;
         {
             let mut ui = self.ui.borrow_mut();
-            ui.summary = profile_summary(name);
+            ui.summary = Some(summary.to_string());
             ui.settings = settings;
             ui.reconnect = running;
         }
@@ -549,14 +663,19 @@ impl App {
         let mut settings = self.ui.borrow().settings.clone();
         settings.remove_profile()?;
         let mut ui = self.ui.borrow_mut();
+        ui.updating.remove(&name);
         ui.profiles = config::profiles();
-        ui.summary = profile_summary(&settings.profile_name);
+        ui.summary = self
+            .profile_summary(&settings.profile_name)
+            .map(|s| s.to_string());
         ui.settings = settings;
         Ok(())
     }
     pub fn connect(&self, shell: &dyn Shell) -> Result<()> {
-        let phase_running = self.ui.borrow().phase == Phase::Running;
-        if phase_running {
+        if !self.stopped() {
+            if self.ui.borrow().phase == Phase::Stopping {
+                return Ok(());
+            }
             let mut ui = self.ui.borrow_mut();
             if let Some(run) = &ui.run {
                 run.cancel();
@@ -564,7 +683,7 @@ impl App {
             ui.phase = Phase::Stopping;
             ui.message = "正在停止…".into();
         } else {
-            ensure!(self.stopped(), "连接正在处理中。");
+            ensure!(!self.ui.borrow().subscribing, "正在下载订阅，请稍候。");
             self.save_options(shell)?;
             let settings = self.ui.borrow().settings.clone();
             let run = engine::start(settings, self.emit.clone())?;
@@ -579,28 +698,29 @@ impl App {
     }
     /// Fetches the groups for a status menu that is about to open.
     pub fn refresh_groups(&self) {
-        let run = {
+        let (run, revision) = {
             let mut ui = self.ui.borrow_mut();
-            if ui.phase != Phase::Running || ui.refreshing {
+            if ui.phase != Phase::Running || ui.refreshing || ui.operation {
                 return;
             }
+            let Some(run) = ui.run.clone() else { return };
             ui.refreshing = true;
-            ui.run.clone()
+            (run, ui.group_revision)
         };
-        if let Some(run) = run {
-            let emit = self.emit.clone();
-            thread::spawn(move || {
-                emit(Event::Groups(
-                    run.id.clone(),
-                    run.api.groups(&run.group_order()).unwrap_or_default(),
-                ));
+        let emit = self.emit.clone();
+        thread::spawn(move || {
+            let groups = run.groups().unwrap_or_else(|error| {
+                run.diagnostic(format!("refresh groups failed: {error:#}"));
+                Vec::new()
             });
-        }
+            emit(Event::Groups(run.id.clone(), revision, groups));
+        });
     }
     pub fn drain(&self, shell: &dyn Shell) {
         let events: Vec<_> = self.receiver.try_iter().collect();
         let mut changed = false;
         let mut groups_changed = false;
+        let mut refresh = false;
         let mut errors = vec![];
         let mut notices = vec![];
         let (mut offer, mut staged, mut due, mut restart) = (None, None, false, false);
@@ -612,20 +732,19 @@ impl App {
             {
                 let mut ui = self.ui.borrow_mut();
                 match event {
-                    Event::Progress(id, message) if current.as_deref() == Some(&id) => {
+                    Event::Progress(id, message)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Starting =>
+                    {
                         ui.message = message
                     }
-                    Event::Ready(id, groups) if current.as_deref() == Some(&id) => {
-                        // Forget choices of nodes or groups the profile no longer has, so
-                        // they are not restored again; the core skipped them already.
-                        if !groups.is_empty() {
-                            let before = ui.settings.selections.len();
-                            ui.settings.selections.retain(|group, choice| {
-                                crate::engine::selectable(&groups, group, choice)
-                            });
-                            if ui.settings.selections.len() != before {
-                                error = ui.settings.save().err();
+                    Event::Ready(id, groups, obsolete)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Starting =>
+                    {
+                        if !obsolete.is_empty() {
+                            for name in obsolete {
+                                ui.settings.selections.remove(&name);
                             }
+                            error = ui.settings.save().err();
                         }
                         ui.groups = groups;
                         groups_changed = true;
@@ -658,61 +777,59 @@ impl App {
                             ui.message = message;
                         }
                     }
-                    Event::Groups(id, groups) if current.as_deref() == Some(&id) => {
+                    Event::Groups(id, revision, groups)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Running =>
+                    {
                         ui.refreshing = false;
                         // Only the menu shows groups; it may already be open.
                         handled = false;
-                        if !groups.is_empty() && groups != ui.groups {
-                            ui.groups = groups;
+                        if revision != ui.group_revision {
+                            refresh = true;
+                        } else if !ui.operation && !groups.is_empty() && groups != ui.groups {
+                            ui.replace_groups(groups);
                             groups_changed = true;
                         }
                     }
-                    Event::Mode(id, mode) if current.as_deref() == Some(&id) => {
+                    Event::Mode(id, mode)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Running =>
+                    {
                         ui.operation = false;
                         ui.settings.mode = mode;
                         error = ui.settings.save().err();
                     }
-                    Event::Selection(id, group, choice, groups)
-                        if current.as_deref() == Some(&id) =>
+                    Event::Selection(id, group, choice)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Running =>
                     {
-                        ui.operation = false;
-                        ui.groups = groups;
+                        ui.selection_changed(group, choice);
                         groups_changed = true;
-                        ui.settings.selections.insert(group, choice);
                         error = ui.settings.save().err();
+                        refresh = true;
                     }
-                    Event::Delays(id, group, delays, groups) if current.as_deref() == Some(&id) => {
-                        ui.testing.remove(&group);
-                        if !groups.is_empty() {
-                            ui.groups = groups;
+                    Event::Delays(id, group, delays)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Running =>
+                    {
+                        if ui.testing.as_ref().is_none_or(|test| test.group != group) {
+                            continue;
                         }
+                        let Some(test) = ui.testing.take() else {
+                            continue;
+                        };
+                        refresh = true;
                         match delays {
                             // A failed node gets a result too, replacing an older delay.
-                            Ok(delays) => {
-                                let Ui {
-                                    groups,
-                                    delays: shown,
-                                    ..
-                                } = &mut *ui;
-                                for choice in groups
-                                    .iter()
-                                    .filter(|g| g.name == group)
-                                    .flat_map(|g| &g.choices)
-                                {
-                                    shown.insert(choice.clone(), delays.get(choice).copied());
-                                }
-                            }
-                            // A test fails when the connection stops during it.
-                            Err(message) if ui.phase == Phase::Running => {
+                            Ok(delays) => ui.record_delays(test, delays),
+                            Err(message) => {
                                 error = Some(anyhow::anyhow!("测试延迟失败：{message}"))
                             }
-                            Err(_) => {}
                         }
+                        ui.group_revision += 1;
                         // Only the menu shows latencies; it may already be open.
                         handled = false;
                         groups_changed = true;
                     }
-                    Event::Error(message) => {
+                    Event::Error(id, message)
+                        if current.as_deref() == Some(&id) && ui.phase == Phase::Running =>
+                    {
                         ui.operation = false;
                         error = Some(anyhow::anyhow!(message));
                     }
@@ -771,6 +888,9 @@ impl App {
             }
             changed |= handled;
             errors.extend(error);
+        }
+        if refresh {
+            self.refresh_groups();
         }
         if changed {
             shell.render();
@@ -839,12 +959,29 @@ impl App {
                 }
                 4 if selection == Some("DIRECT") && idle => Some(Action::Delay(GROUP.into())),
                 // Each choice has a result, a delay or a failure, whether or not it passed.
-                5 if ui.testing.is_empty() && ui.delays.len() == 2 => other(),
+                5 if ui.testing.is_none() && ui.delays.len() == 2 => other(),
                 // The other profile has no node choices of its own yet.
-                6 if running && ui.settings.selections.is_empty() => other(),
-                7 if running && selection == Some("DIRECT") => Some(Action::Connect),
-                8 | 9 if ui.phase == Phase::Stopped => other(),
-                10 if ui.phase == Phase::Stopped => Some(Action::Quit),
+                6 if running && ui.settings.selections.is_empty() => {
+                    assert!(
+                        ui.groups
+                            .iter()
+                            .any(|g| g.name == GROUP && g.current == "REJECT"),
+                        "another profile inherited a selector from the shared core cache"
+                    );
+                    other()
+                }
+                7 if running && selection == Some("DIRECT") => Some(Action::Reconnect),
+                8 if running
+                    && selection == Some("DIRECT")
+                    && ui
+                        .groups
+                        .iter()
+                        .any(|g| g.name == GROUP && g.current == "DIRECT") =>
+                {
+                    Some(Action::Connect)
+                }
+                9 | 10 if ui.phase == Phase::Stopped => other(),
+                11 if ui.phase == Phase::Stopped => Some(Action::Quit),
                 _ => None,
             };
             (step, action)
@@ -855,7 +992,7 @@ impl App {
         self.ui.borrow_mut().smoke_step = Some(step + 1);
         if action == Action::Quit {
             println!(
-                "PASS native Rust UI: settings toggles, mode changes, node selection, latency test, profile switching, window close/reopen, core stop"
+                "PASS native Rust UI: cancel startup, reconnect, restore selection, settings toggles, mode changes, node selection, latency test, profile switching, window close/reopen, core stop"
             );
             shell.quit();
             return;
@@ -942,7 +1079,14 @@ impl App {
             // file system would keep both and others would show the old name.
             0 => Some(current),
             1 => (2..)
-                .map(|number| format!("{name} {number}"))
+                .map(|number| {
+                    let suffix = format!(" {number}");
+                    let mut stem = name.to_owned();
+                    while stem.len() + suffix.len() > config::PROFILE_NAME_BYTES {
+                        stem.pop();
+                    }
+                    format!("{stem}{suffix}")
+                })
                 .find(|name| existing(name).is_none()),
             _ => None,
         }
@@ -960,8 +1104,11 @@ impl App {
             };
             let settings = config::import_profile(&path, Some(&name))?;
             let mut ui = self.ui.borrow_mut();
+            ui.updating.remove(&name);
             ui.profiles = config::profiles();
-            ui.summary = profile_summary(&settings.profile_name);
+            ui.summary = self
+                .profile_summary(&settings.profile_name)
+                .map(|s| s.to_string());
             ui.settings = settings;
         }
         shell.render();
@@ -1007,33 +1154,49 @@ impl App {
                 .iter()
                 .filter(|(name, subscription)| {
                     profiles.contains(name)
-                        && !updating.contains(*name)
+                        && !updating.contains_key(*name)
                         && (manual || subscription.due(now))
                 })
                 .map(|(name, subscription)| {
                     // A manual update downloads in full, in case the saved copy was edited.
                     let etag = (!manual).then(|| subscription.etag.clone()).flatten();
-                    (name.clone(), subscription.url.clone(), etag)
+                    (
+                        uuid::Uuid::new_v4(),
+                        name.clone(),
+                        subscription.url.clone(),
+                        etag,
+                    )
                 })
                 .collect();
-            updating.extend(jobs.iter().map(|(name, _, _)| name.clone()));
+            updating.extend(jobs.iter().map(|(id, name, _, _)| (name.clone(), *id)));
             jobs
         };
         if jobs.is_empty() {
             return;
         }
         shell.render();
-        for (name, url, etag) in jobs {
+        // Cap concurrent curl processes and response buffers for large profile lists.
+        let workers = jobs.len().min(3);
+        let jobs = Arc::new(std::sync::Mutex::new(jobs.into_iter()));
+        for _ in 0..workers {
             let emit = self.emit.clone();
+            let jobs = jobs.clone();
             thread::spawn(move || {
-                let result =
-                    subscription::fetch(&url, etag.as_deref(), proxy).map_err(|e| format!("{e:#}"));
-                emit(Event::Subscription(subscription::Event::Updated {
-                    name,
-                    url,
-                    manual,
-                    result,
-                }));
+                loop {
+                    let next = jobs.lock().unwrap().next();
+                    let Some((id, name, url, etag)) = next else {
+                        break;
+                    };
+                    let result = subscription::fetch(&url, etag.as_deref(), proxy)
+                        .map_err(|e| format!("{e:#}"));
+                    emit(Event::Subscription(subscription::Event::Updated {
+                        id,
+                        name,
+                        url,
+                        manual,
+                        result,
+                    }));
+                }
             });
         }
     }
@@ -1047,13 +1210,50 @@ impl App {
                 }
             }
             subscription::Event::Updated {
+                id,
                 name,
                 url,
                 manual,
                 result,
             } => {
+                // A reimport of the same link also supersedes a pending request.
+                if self.ui.borrow().updating.get(&name) != Some(&id) {
+                    return;
+                }
+                if self
+                    .ui
+                    .borrow()
+                    .settings
+                    .subscriptions
+                    .get(&name)
+                    .is_none_or(|entry| entry.url != url)
+                {
+                    self.ui.borrow_mut().updating.remove(&name);
+                    shell.render();
+                    return;
+                }
+                let warning = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|download| self.review_change(&name, download));
+                let approved = !manual
+                    || warning
+                        .as_deref()
+                        .is_none_or(|reason| self.confirm_change(shell, &name, reason));
+                // A modal alert can deliver new events, including a reimport.
+                if self.ui.borrow().updating.get(&name) != Some(&id) {
+                    return;
+                }
                 self.ui.borrow_mut().updating.remove(&name);
-                self.subscription_updated(shell, &name, &url, manual, result)
+                if !approved {
+                    shell.render();
+                    return;
+                }
+                if !manual && warning.is_some() {
+                    self.hold_update(&name, &url)
+                } else {
+                    self.subscription_updated(shell, &name, &url, manual, result)
+                }
             }
         };
         shell.render();
@@ -1078,6 +1278,7 @@ impl App {
             })
             .map(|(name, _)| name.clone());
         // The same link again refreshes its profile; another one needs a free name.
+        let same_link = known.is_some();
         let name = match known {
             Some(name) => name,
             None => {
@@ -1091,30 +1292,65 @@ impl App {
                 name
             }
         };
-        config::store_profile(&name, yaml)?;
         let mut settings = self.ui.borrow().settings.clone();
+        if same_link {
+            if let Some(warning) = self.review_change(&name, &download) {
+                if !self.confirm_change(shell, &name, &warning) {
+                    return Ok(());
+                }
+                settings = self.ui.borrow().settings.clone();
+                ensure!(
+                    self.stopped()
+                        && settings
+                            .subscriptions
+                            .get(&name)
+                            .is_some_and(|s| s.url == url),
+                    "配置或连接已变更，请重新导入。"
+                );
+            }
+        }
         let mut entry = Subscription::new(url);
         entry.checked(&download, subscription::now());
         let interval = entry.interval;
         settings.subscriptions.insert(name.clone(), entry);
         settings.switch_profile(&name);
-        // The new copy may have renamed its groups and nodes.
-        settings.selections.clear();
-        settings.mode = "rule".into();
-        settings.save()?;
+        // Reimporting the same link is a refresh. The next start will drop stale choices.
+        if !same_link {
+            settings.selections.clear();
+            settings.mode = "rule".into();
+        }
+        settings.save_profile_change(&name, Some(yaml), true)?;
+        self.remember_summary(&name, download.summary);
         {
             let mut ui = self.ui.borrow_mut();
+            ui.updating.remove(&name);
             ui.profiles = config::profiles();
-            ui.summary = profile_summary(&name);
+            ui.summary = Some(download.summary.to_string());
             ui.settings = settings;
         }
         shell.render();
-        let stats = profile_summary(&name).unwrap_or_default();
+        let stats = self.ui.borrow().summary.clone().unwrap_or_default();
         shell.alert(
             &format!("已导入订阅「{name}」"),
             &format!("{stats}。\n\n每 {interval} 小时自动更新一次，也可以在菜单「配置 → 更新订阅」中手动更新。"),
             &[],
         );
+        Ok(())
+    }
+    // Leave the saved ETag, last successful check and selection untouched.
+    fn hold_update(&self, name: &str, url: &str) -> Result<()> {
+        let mut settings = self.ui.borrow().settings.clone();
+        if let Some(entry) = settings
+            .subscriptions
+            .get_mut(name)
+            .filter(|e| e.url == url)
+        {
+            entry.review_required = true;
+            entry.failed = subscription::now();
+            entry.error = None;
+            settings.save()?;
+            self.ui.borrow_mut().settings = settings;
+        }
         Ok(())
     }
     fn subscription_updated(
@@ -1146,28 +1382,28 @@ impl App {
                 return Ok(());
             }
         };
-        let path = config::profile_path(name);
-        let changed = match download.yaml.as_deref() {
-            Some(yaml) if fs::read_to_string(&path).ok().as_deref() != Some(yaml) => {
-                config::store_profile(name, yaml)?;
-                true
-            }
-            _ => false,
-        };
         entry.checked(&download, now);
-        settings.save()?;
+        let changed = if let Some(yaml) = download.yaml.as_deref() {
+            let changed = settings.save_profile_change(name, Some(yaml), true)?;
+            self.remember_summary(name, download.summary);
+            changed
+        } else {
+            settings.save()?;
+            false
+        };
         let (active, running) = {
             let mut ui = self.ui.borrow_mut();
             ui.settings = settings;
             let active = ui.settings.profile_name == name;
             if changed && active {
-                ui.summary = profile_summary(name);
+                ui.summary = Some(download.summary.to_string());
             }
             // A connection that is still starting may already have read the old copy.
             (active, !matches!(ui.phase, Phase::Stopped | Phase::Failed))
         };
         let mut reconnecting = false;
-        if changed && active && running {
+        let pending = active && running && (changed || self.ui.borrow().stale);
+        if pending {
             let ready = {
                 let ui = self.ui.borrow();
                 ui.phase == Phase::Running && ui.menu_enabled()
@@ -1183,11 +1419,14 @@ impl App {
             }
         }
         if manual {
-            let text = match (changed, reconnecting, active && running) {
-                (true, true, _) => "已下载新配置，正在重新连接以使用它。",
-                (true, false, true) => "已下载新配置，重新连接后生效。",
-                (true, false, false) => "已下载新配置。",
-                (false, ..) => "配置没有变化。",
+            let text = if reconnecting {
+                "正在重新连接以使用已下载的新配置。"
+            } else if pending {
+                "已下载新配置，重新连接后生效。"
+            } else if changed {
+                "已下载新配置。"
+            } else {
+                "配置没有变化。"
             };
             shell.alert(&format!("订阅「{name}」已更新"), text, &[]);
         }
@@ -1297,8 +1536,18 @@ impl App {
             .profiles
             .iter()
             .map(|name| {
+                let label = if ui
+                    .settings
+                    .subscriptions
+                    .get(name)
+                    .is_some_and(|s| s.review_required)
+                {
+                    format!("{name}（订阅待确认）")
+                } else {
+                    name.clone()
+                };
                 item(
-                    name,
+                    &label,
                     Some(Action::Profile(name.clone())),
                     enabled,
                     Some(*name == ui.settings.profile_name),
@@ -1347,6 +1596,7 @@ impl App {
                 None,
             ));
         }
+        let (connect_title, connect_enabled) = ui.connection_button();
         let mut entries = vec![
             item(&format!("FlowBar · {}", ui.message), None, false, None),
             Entry::Menu {
@@ -1359,16 +1609,7 @@ impl App {
                 groups: false,
             },
             Entry::Separator,
-            item(
-                if ui.phase == Phase::Running {
-                    "停止连接"
-                } else {
-                    "启动连接"
-                },
-                Some(Action::Connect),
-                enabled,
-                None,
-            ),
+            item(connect_title, Some(Action::Connect), connect_enabled, None),
             Entry::Menu {
                 title: "分流模式".into(),
                 entries: [
@@ -1389,10 +1630,13 @@ impl App {
                 groups: false,
             },
         ];
-        if !ui.groups.is_empty() {
+        if ui.phase == Phase::Running {
+            entries.insert(4, item("重新连接", Some(Action::Reconnect), enabled, None));
+        }
+        if ui.groups.iter().any(|g| !g.hidden) {
             entries.push(Entry::Menu {
                 title: "策略组与节点".into(),
-                entries: group_entries(&ui),
+                entries: GroupMenu::new(&ui).entries(cfg!(target_os = "linux")),
                 groups: true,
             });
         }
@@ -1452,7 +1696,7 @@ impl App {
     }
     pub fn view(&self) -> View {
         let ui = self.ui.borrow();
-        let busy = matches!(ui.phase, Phase::Starting | Phase::Stopping);
+        let (start_title, start_enabled) = ui.connection_button();
         let stopped = matches!(ui.phase, Phase::Stopped | Phase::Failed);
         let imported = ui.summary.is_some();
         let login = sys::login_status();
@@ -1506,66 +1750,20 @@ impl App {
             phase: ui.phase,
             message: ui.message.clone(),
             logs: ui.run.is_some() || ui.log.is_some(),
-            start_title: if busy {
-                "处理中…"
-            } else if ui.phase == Phase::Running {
-                "停止连接"
-            } else {
-                "启动连接"
-            },
-            start_enabled: !busy,
+            start_title,
+            start_enabled,
         }
     }
     /// The update entry's action in the menu and settings window.
     pub fn update_action(&self) -> Option<Action> {
         update_entry(&self.ui.borrow().update).1
     }
-    /// The 策略组与节点 submenu's entries, for a front end that refreshes it while open.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg(windows)]
     pub fn group_entries(&self) -> Vec<Entry> {
-        group_entries(&self.ui.borrow())
+        GroupMenu::new(&self.ui.borrow()).entries(true)
     }
 }
 
-/// Each group as a submenu: a latency test, then its choices with their latencies once
-/// tested. Only selector groups accept a choice.
-fn group_entries(ui: &Ui) -> Vec<Entry> {
-    let enabled = ui.menu_enabled();
-    ui.groups
-        .iter()
-        .map(|group| {
-            let testing = ui.testing.contains(&group.name);
-            let mut entries = vec![
-                item(
-                    if testing {
-                        "正在测试延迟…"
-                    } else {
-                        "测试延迟"
-                    },
-                    Some(Action::Delay(group.name.clone())),
-                    enabled && !testing,
-                    None,
-                ),
-                Entry::Separator,
-            ];
-            entries.extend(group.choices.iter().map(|choice| Entry::Item {
-                title: choice.clone(),
-                detail: ui.delays.get(choice).map(|delay| delay_text(*delay)),
-                action: Some(Action::Select(group.name.clone(), choice.clone())),
-                enabled: enabled && group.kind.eq_ignore_ascii_case("selector"),
-                checked: Some(&group.current == choice),
-            }));
-            Entry::Menu {
-                title: format!("{} → {}", group.name, group.current),
-                entries,
-                groups: false,
-            }
-        })
-        .collect()
-}
-fn delay_text(delay: Option<u16>) -> String {
-    delay.map_or_else(|| "超时".into(), |ms| format!("{ms} ms"))
-}
 /// Menu and settings window text for the update state, and the action it offers.
 fn update_entry(update: &Update) -> (String, Option<Action>) {
     match update {
@@ -1586,8 +1784,10 @@ fn subscription_status(ui: &Ui) -> Option<String> {
     if !ui.profiles.contains(name) {
         return None;
     }
-    Some(if ui.updating.contains(name) {
+    Some(if ui.updating.contains_key(name) {
         "订阅更新中…".into()
+    } else if entry.review_required {
+        "订阅内容减少，点「更新订阅」确认".into()
     } else if ui.stale {
         "订阅已更新，重新连接后生效".into()
     } else if entry.error.is_some() {
@@ -1602,16 +1802,72 @@ fn subscription_status(ui: &Ui) -> Option<String> {
         )
     })
 }
-/// Counts shown in the settings window. Parsing a large profile is costly, so callers cache it.
-fn profile_summary(name: &str) -> Option<String> {
-    let yaml = fs::read_to_string(config::profile_path(name)).ok()?;
-    let summary = config::summary(&yaml).ok()?;
-    Some(format!(
-        "{} 个节点 · {} 个策略组 · {} 条规则",
-        summary.proxies,
-        summary.groups.len(),
-        summary.rules
-    ))
+/// Only keep aggregate counts, never a second copy of node credentials.
+/// Atomic replacement changes the file identity even for same-size downloads.
+#[derive(PartialEq, Eq)]
+struct ProfileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(windows)]
+    created: SystemTime,
+}
+
+impl ProfileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+            #[cfg(windows)]
+            created: meta.created().ok()?,
+        })
+    }
+}
+
+impl App {
+    // A successful download has already been parsed by a worker.
+    fn remember_summary(&self, name: &str, summary: config::Summary) {
+        if let Some(stamp) = ProfileStamp::read(&config::profile_path(name)) {
+            self.summaries
+                .borrow_mut()
+                .insert(name.into(), (stamp, summary));
+        }
+    }
+    fn profile_summary(&self, name: &str) -> Option<config::Summary> {
+        let path = config::profile_path(name);
+        let stamp = ProfileStamp::read(&path);
+        if let Some((cached, counts)) = self.summaries.borrow().get(name) {
+            if Some(cached) == stamp.as_ref() {
+                return Some(*counts);
+            }
+        }
+        let summary = config::summary(&fs::read_to_string(path).ok()?).ok()?;
+        if let Some(stamp) = stamp {
+            self.summaries
+                .borrow_mut()
+                .insert(name.into(), (stamp, summary));
+        }
+        Some(summary)
+    }
+
+    fn review_change(&self, name: &str, download: &Download) -> Option<String> {
+        download.yaml.as_ref()?;
+        let old = self.profile_summary(name)?;
+        old.needs_review(download.summary).then(|| format!(
+            "原配置  {old}\n新配置  {}\n\n订阅可能只返回了部分内容。替换后，分流规则或节点选择可能失效。",
+            download.summary))
+    }
+    fn confirm_change(&self, shell: &dyn Shell, name: &str, warning: &str) -> bool {
+        shell.alert(
+            &format!("订阅「{name}」内容大幅减少"),
+            warning,
+            &["保留原配置", "备份并替换"],
+        ) == 1
+    }
 }
 
 /// Registers and removes the login item; runs in the UI test's isolated environment.
@@ -1692,11 +1948,202 @@ mod tests {
     }
     fn download(yaml: Option<String>, etag: &str) -> Download {
         Download {
+            summary: yaml
+                .as_deref()
+                .map(|v| config::summary(v).unwrap())
+                .unwrap_or_default(),
             yaml,
             name: Some("zgo-or".into()),
             interval: Some(12),
             etag: Some(etag.into()),
         }
+    }
+
+    fn group(name: &str, current: &str, choices: &[&str]) -> Group {
+        Group {
+            name: name.into(),
+            current: current.into(),
+            choices: choices.iter().copied().map(String::from).collect(),
+            kind: "Selector".into(),
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn nested_groups_show_the_exit_but_actions_target_the_immediate_member() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let mut ui = Ui::default();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+        ui.groups = vec![
+            group("AI", "MESL", &["MESL", "DIRECT"]),
+            group("MESL", "日本", &["日本"]),
+            group("日本", "东京", &["东京", "大阪"]),
+        ];
+        ui.groups[1].hidden = true;
+        ui.delays.insert("东京".into(), Some(111));
+        ui.delays.insert("大阪".into(), None);
+        ui.delays.insert("MESL".into(), Some(110));
+        let menu = GroupMenu::new(&ui);
+        let headers = menu.entries(false);
+        assert_eq!(headers.len(), 2);
+        assert!(matches!(&headers[0], Entry::Menu { title, entries, .. }
+            if title == "AI → MESL → 日本 → 东京" && entries.is_empty()));
+        let entries = menu.choices(&ui.groups[0]);
+        assert!(
+            matches!(&entries[2], Entry::Item { title, checked: Some(true), action: Some(Action::Select(g, c)), .. }
+            if title == "MESL → 日本 → 东京" && g == "AI" && c == "MESL")
+        );
+        let entries = menu.choices(&ui.groups[2]);
+        assert!(matches!(&entries[0], Entry::Item {title, ..} if title.contains("1/2")));
+        ui.selection_changed("日本".into(), "大阪".into());
+        assert!(!ui.delays.contains_key("MESL"));
+        assert_eq!(ui.delays["东京"], Some(111));
+        assert_eq!(ui.groups[2].current, "大阪");
+        ui.groups[2].choices = vec!["东京".into()];
+        ui.groups[2].current = "东京".into();
+        let entries = GroupMenu::new(&ui).entries(false);
+        assert!(
+            matches!(&entries[1], Entry::Menu { title, .. } if title.contains("上次选择暂不可用"))
+        );
+        ui.groups[2].current = "AI".into();
+        let entries = GroupMenu::new(&ui).entries(true);
+        assert!(matches!(&entries[0], Entry::Menu { title, .. } if title.contains("循环引用")));
+    }
+
+    #[test]
+    fn refreshed_members_are_not_mislabeled_by_an_older_test() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let mut ui = Ui::default();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+        ui.groups = vec![
+            group("AI", "MESL", &["MESL", "A", "B"]),
+            group("MESL", "A", &["A"]),
+        ];
+        ui.delays.insert("B".into(), Some(90));
+        ui.delays.insert("MESL".into(), Some(120));
+        let test = DelayTest {
+            group: "AI".into(),
+            revision: ui.group_revision,
+            members: ui.groups[0].choices.iter().cloned().collect(),
+        };
+        ui.replace_groups(vec![
+            group("AI", "MESL", &["MESL", "A", "C"]),
+            group("MESL", "C", &["C"]),
+        ]);
+        assert!(ui.delays.is_empty());
+        assert_ne!(test.revision, ui.group_revision);
+        ui.record_delays(test, [("A".into(), 99), ("MESL".into(), 250)].into());
+        assert_eq!(ui.delays, [("A".into(), Some(99))].into());
+    }
+
+    #[test]
+    fn disconnected_session_errors_do_not_clear_an_operation_or_show_a_dialog() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let app = App::new(|| {});
+        let shell = Mock::default();
+        app.ui.borrow_mut().operation = true;
+        (app.emit)(Event::Error("old".into(), "stale".into()));
+        app.drain(&shell);
+        assert!(app.ui.borrow().operation);
+        assert!(shell.take_alerts().is_empty());
+        assert!(!app.ui.borrow().connection_button().1);
+        app.ui.borrow_mut().phase = Phase::Starting;
+        assert_eq!(app.ui.borrow().connection_button(), ("取消连接", true));
+        app.connect(&shell).unwrap();
+        assert_eq!(app.ui.borrow().connection_button(), ("正在停止…", false));
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+    }
+
+    #[test]
+    fn shorter_subscription_is_held_until_explicitly_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let app = App::new(|| {});
+        let shell = Mock::default();
+        let link = "https://example.invalid/sub";
+        let make = |groups: usize, rules: usize| {
+            let mut yaml = "proxies: [{name: node, type: direct}]\nproxy-groups:\n".to_string();
+            for index in 0..groups {
+                yaml.push_str(&format!(
+                    "  - {{name: g{index}, type: select, proxies: [node]}}\n"
+                ));
+            }
+            yaml.push_str("rules:\n");
+            for index in 0..rules {
+                yaml.push_str(&format!("  - DOMAIN,app{index}.invalid,g0\n"));
+            }
+            yaml
+        };
+        let full = make(31, 3491);
+        let small = make(10, 2);
+        app.add_subscription(&shell, link.into(), download(Some(full.clone()), "v1"))
+            .unwrap();
+        shell.take_alerts();
+        let path = config::profile_path("zgo-or");
+        let backup = config::home().join("Backups/Subscriptions/zgo-or.yaml");
+        let apply = |manual| {
+            let id = uuid::Uuid::new_v4();
+            app.ui.borrow_mut().updating.insert("zgo-or".into(), id);
+            app.finish_download(
+                &shell,
+                subscription::Event::Updated {
+                    id,
+                    name: "zgo-or".into(),
+                    url: link.into(),
+                    manual,
+                    result: Ok(download(Some(small.clone()), "v2")),
+                },
+            );
+        };
+        apply(false);
+        assert!(shell.take_alerts().is_empty());
+        let saved = Settings::load();
+        let entry = &saved.subscriptions["zgo-or"];
+        assert!(entry.review_required && !entry.due(subscription::now()));
+        assert_eq!(entry.etag.as_deref(), Some("v1"));
+        assert!(
+            subscription_status(&app.ui.borrow())
+                .unwrap()
+                .contains("确认")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), full);
+        assert!(!backup.exists());
+        shell.answers.borrow_mut().push_back(0);
+        apply(true);
+        assert_eq!(shell.take_alerts(), ["订阅「zgo-or」内容大幅减少"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), full);
+        // A reimport of the same link must not bypass review either.
+        app.add_subscription(&shell, link.into(), download(Some(small.clone()), "v2"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), full);
+        shell.answers.borrow_mut().push_back(1);
+        apply(true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), small);
+        assert_eq!(fs::read_to_string(backup).unwrap(), full);
+        let accepted = Settings::load();
+        assert!(!accepted.subscriptions["zgo-or"].review_required);
+        assert_eq!(accepted.subscriptions["zgo-or"].etag.as_deref(), Some("v2"));
+        assert_eq!(app.profile_summary("zgo-or").unwrap().groups, 10);
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
+    }
+
+    #[test]
+    fn cached_counts_follow_replacement_and_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        config::TEST_HOME.with(|home| *home.borrow_mut() = Some(temp.path().into()));
+        let app = App::new(|| {});
+        let source = "proxies: []\nrules: ['MATCH,DIRECT']";
+        let next = "proxies: []\nrules: []";
+        config::store_profile("test", source).unwrap();
+        assert_eq!(app.profile_summary("test").unwrap().rules, 1);
+        config::store_profile("test", &format!("{next:width$}", width = source.len())).unwrap();
+        assert_eq!(app.profile_summary("test").unwrap().rules, 0);
+        fs::remove_file(config::profile_path("test")).unwrap();
+        assert!(app.profile_summary("test").is_none());
+        config::TEST_HOME.with(|home| *home.borrow_mut() = None);
     }
 
     #[test]
@@ -1710,9 +2157,12 @@ mod tests {
             app.finish_download(&shell, subscription::Event::Imported(url.into(), result))
         };
         let updated = |url: &str, manual, result| {
+            let id = uuid::Uuid::new_v4();
+            app.ui.borrow_mut().updating.insert("zgo-or".into(), id);
             app.finish_download(
                 &shell,
                 subscription::Event::Updated {
+                    id,
                     name: "zgo-or".into(),
                     url: url.into(),
                     manual,
@@ -1765,10 +2215,34 @@ mod tests {
             ["已有名为「zgo-or」的配置", "已导入订阅「zgo-or 2」"]
         );
         assert_eq!(app.ui.borrow().profiles, ["zgo-or", "zgo-or 2"]);
+        let superseded = uuid::Uuid::new_v4();
+        app.ui
+            .borrow_mut()
+            .updating
+            .insert("zgo-or".into(), superseded);
         // The same link again refreshes its own profile without asking.
+        app.ui
+            .borrow_mut()
+            .settings
+            .profile_selections
+            .insert("zgo-or".into(), [("choice".into(), "a".into())].into());
         imported(&link, Ok(download(Some(profile(&["a"])), "\"1\"")));
         assert_eq!(shell.take_alerts(), ["已导入订阅「zgo-or」"]);
         assert_eq!(app.ui.borrow().profiles.len(), 2);
+        assert_eq!(app.ui.borrow().settings.selections["choice"], "a");
+
+        app.finish_download(
+            &shell,
+            subscription::Event::Updated {
+                id: superseded,
+                name: "zgo-or".into(),
+                url: link.clone(),
+                manual: false,
+                result: Ok(download(Some(profile(&["outdated"])), "old")),
+            },
+        );
+        assert_eq!(saved("zgo-or"), profile(&["a"]));
+        assert!(app.ui.borrow().updating.is_empty());
 
         // An automatic update saves new content quietly and keeps the node choices.
         app.ui
@@ -1795,6 +2269,10 @@ mod tests {
         assert_eq!(shell.take_alerts(), ["订阅「zgo-or」已更新"]);
         assert_eq!(saved("zgo-or"), profile(&["a", "c"]));
 
+        assert_eq!(
+            fs::read_to_string(temporary.path().join("Backups/Subscriptions/zgo-or.yaml")).unwrap(),
+            profile(&["a"])
+        );
         // A failed automatic update is recorded for a later retry; a manual one is reported.
         updated(&link, false, Err("HTTP 404".into()));
         assert!(shell.take_alerts().is_empty());

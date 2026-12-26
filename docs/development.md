@@ -53,12 +53,17 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked -- --test-threads=1
 
-# 代理请求、DIRECT/REJECT、控制接口、配置检查
+# 代理请求、DIRECT/REJECT、控制接口、配置检查、两个本地 DNS 的节点解析分流
 python3 scripts/smoke-test.py
 
-# 窗口操作、节点选择、延迟测试、切换配置、登录项注册和撤销
+# 使用独立临时目录和模拟节点反复启停，检查端口复用、同名策略组隔离、选择恢复、失败清理和会话数量
+# macOS 和 Linux 还会中断测试会话自己的内核，验证端口释放和后续启动
+python3 scripts/stability-test.py --cycles 30
+
+# 窗口操作、取消启动、节点选择、延迟测试、同名策略组跨配置切换和重连
+# 省略 --skip-login 会测试登录项注册和撤销（Windows 仅在 CI 中测试）
 # Linux 需要显示器和 D-Bus，前面加上 xvfb-run -a dbus-run-session --
-python3 scripts/ui-smoke-test.py
+python3 scripts/ui-smoke-test.py --skip-login
 
 # Linux 托盘菜单和延迟测试
 xvfb-run -a dbus-run-session -- python3 scripts/tray-smoke-test.py

@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='flowbar-tray-') as temp:
         assert not delays() and '测试延迟' in layout(service, menu)
         click(service, menu, '测试延迟')
         assert pump(15, lambda: any(label.startswith('REJECT    ') for label in delays())), delays()
-        assert 'REJECT    超时' in delays(), delays()
+        assert 'REJECT    失败' in delays(), delays()
         print('PASS tray menu tests node latency on request')
         click(service, menu, '备用')
         assert pump(30, lambda: '配置：备用' in layout(service, menu)

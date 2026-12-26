@@ -1,6 +1,5 @@
-use super::{Action, App, Entry, Form, Login, Phase, Shell};
+use super::{Action, App, Entry, Form, GroupMenu, Login, Phase, Shell};
 use crate::{
-    api::Group,
     config,
     engine::{Emit, Event},
     update,
@@ -58,8 +57,9 @@ struct Window {
 #[derive(Default)]
 struct Mac {
     status_item: Option<Retained<NSStatusItem>>,
-    /// The 策略组与节点 submenu and the groups it was built from.
-    groups_menu: Option<(Retained<NSMenu>, Vec<Group>)>,
+    /// The group list, with names in display order. Node menus are filled on demand.
+    groups_menu: Option<(Retained<NSMenu>, Vec<String>)>,
+    open_group: Option<String>,
     window: Option<Window>,
     menu_probe: Option<MenuProbe>,
 }
@@ -97,9 +97,28 @@ define_class!(
     }
     unsafe impl NSMenuDelegate for Delegate {
         #[unsafe(method(menuNeedsUpdate:))]
-        fn needs_update(&self, menu: &NSMenu) { self.fill_menu(menu); }
+        fn needs_update(&self, menu: &NSMenu) {
+            if self.is_status_menu(menu) {
+                self.fill_menu(menu);
+            } else if let Some(name) = self.group_for_menu(menu) {
+                self.fill_choices(menu, &name);
+            }
+        }
         #[unsafe(method(menuWillOpen:))]
-        fn will_open(&self, _menu: &NSMenu) { self.ivars().app.refresh_groups(); }
+        fn will_open(&self, menu: &NSMenu) {
+            if self.is_status_menu(menu) {
+                self.ivars().app.refresh_groups();
+            } else if let Some(name) = self.group_for_menu(menu) {
+                self.ivars().mac.borrow_mut().open_group = Some(name);
+            }
+        }
+        #[unsafe(method(menuDidClose:))]
+        fn did_close(&self, menu: &NSMenu) {
+            let name = self.group_for_menu(menu);
+            if self.is_status_menu(menu) || name == self.ivars().mac.borrow().open_group {
+                self.ivars().mac.borrow_mut().open_group = None;
+            }
+        }
     }
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowWillClose:))]
@@ -239,14 +258,18 @@ impl Shell for Delegate {
         let mtm = self.mtm();
         let groups_menu = NSMenu::new(mtm);
         groups_menu.setAutoenablesItems(false);
-        self.add_entries(&groups_menu, self.ivars().app.group_entries(), &mut None);
-        let groups = self.ivars().app.ui.borrow().groups.clone();
-        let index = groups.iter().position(|g| g.name == group).unwrap();
+        let headers = GroupMenu::new(&self.ivars().app.ui.borrow()).entries(false);
+        self.add_entries(&groups_menu, headers, &mut None);
+        let groups = self.visible_names();
+        let index = groups.iter().position(|name| name == group).unwrap();
         let menu = groups_menu
             .itemAtIndex(index as isize)
             .unwrap()
             .submenu()
             .unwrap();
+        self.ivars().mac.borrow_mut().groups_menu = Some((groups_menu, groups));
+        assert_eq!(menu.numberOfItems(), 0, "an unopened group was populated");
+        self.needs_update(sel!(menuNeedsUpdate:), &menu);
         let button = menu
             .itemAtIndex(0)
             .unwrap()
@@ -254,7 +277,6 @@ impl Shell for Delegate {
             .unwrap()
             .downcast::<DelayButton>()
             .unwrap();
-        self.ivars().mac.borrow_mut().groups_menu = Some((groups_menu, groups));
         self.ivars().app.ui.borrow_mut().smoke_step = None;
         self.ivars().mac.borrow_mut().menu_probe = Some(MenuProbe {
             menu: menu.clone(),
@@ -293,8 +315,8 @@ impl Shell for Delegate {
                 // performClick runs a short nested event loop for the button animation.
                 // On a fast runner the request can finish before it returns.
                 let ui = delegate.ivars().app.ui.borrow();
-                assert!(!ui.testing.is_empty() || ui.delays.len() == 2);
-            } else if delegate.ivars().app.ui.borrow().testing.is_empty() {
+                assert!(ui.testing.is_some() || ui.delays.len() == 2);
+            } else if delegate.ivars().app.ui.borrow().testing.is_none() {
                 assert_eq!(delegate.ivars().app.ui.borrow().delays.len(), 2);
                 assert!(button.isEnabled());
                 let menu = {
@@ -305,22 +327,20 @@ impl Shell for Delegate {
                 };
                 // Result titles have been refreshed while the real menu is tracking.
                 assert!(menu.itemAtIndex(2).unwrap().attributedTitle().is_some());
-                let entries = delegate.ivars().app.group_entries();
-                let Entry::Menu { entries, .. } = &entries[0] else {
-                    unreachable!()
-                };
+                let ui = delegate.ivars().app.ui.borrow();
+                let entries = GroupMenu::new(&ui).choices(&ui.groups[0]);
                 assert!(
-                    menu.size().width >= tab_location(entries) + 48.0,
+                    menu.size().width >= tab_location(&entries) + 48.0,
                     "open latency menu clipped its result column"
                 );
                 assert!(
-                    menu.itemAtIndex(3)
+                    menu.itemAtIndex(2)
                         .unwrap()
                         .attributedTitle()
                         .unwrap()
                         .string()
                         .to_string()
-                        .ends_with("超时")
+                        .ends_with("失败")
                 );
                 menu.cancelTracking();
             }
@@ -353,6 +373,21 @@ impl Shell for Delegate {
                 .unwrap()
                 .passed
         );
+        assert!(self.ivars().mac.borrow().open_group.is_none());
+        self.ivars().mac.borrow_mut().groups_menu = None;
+        self.needs_update(sel!(menuNeedsUpdate:), &menu);
+        assert!(self.ivars().mac.borrow().groups_menu.is_none());
+        let root = self
+            .ivars()
+            .mac
+            .borrow()
+            .status_item
+            .as_ref()
+            .unwrap()
+            .menu(mtm)
+            .unwrap();
+        self.needs_update(sel!(menuNeedsUpdate:), &root);
+        assert!(self.ivars().mac.borrow().groups_menu.is_some());
         println!(
             "PASS native macOS latency button keeps its menu visible through asynchronous results"
         );
@@ -366,7 +401,7 @@ impl Shell for Delegate {
         if let Some((_, shown)) = &mac.groups_menu {
             assert_eq!(
                 shown,
-                &self.ivars().app.ui.borrow().groups,
+                &self.visible_names(),
                 "open node menu still shows the previous profile"
             );
         }
@@ -595,33 +630,34 @@ impl Shell for Delegate {
     /// with the same names and choices are updated in place, so a submenu the user is
     /// browsing stays open.
     fn groups_changed(&self) {
-        let groups = self.ivars().app.ui.borrow().groups.clone();
-        let entries = self.ivars().app.group_entries();
-        let mut mac = self.ivars().mac.borrow_mut();
-        let Some((menu, shown)) = mac.groups_menu.as_mut() else {
+        let Some((menu, shown)) = self.ivars().mac.borrow().groups_menu.clone() else {
             return;
         };
-        let same_shape = shown.len() == groups.len()
-            && shown.iter().zip(&groups).all(|(old, new)| {
-                old.name == new.name && old.kind == new.kind && old.choices == new.choices
-            });
-        if !same_shape {
+        let names = self.visible_names();
+        let ui = self.ivars().app.ui.borrow();
+        let model = GroupMenu::new(&ui);
+        let headers = model.entries(false);
+        if shown != names {
             menu.removeAllItems();
-            self.add_entries(menu, entries, &mut None);
-        } else {
-            for (index, entry) in entries.into_iter().enumerate() {
-                let (Some(item), Entry::Menu { title, entries, .. }) =
-                    (menu.itemAtIndex(index as isize), entry)
-                else {
-                    continue;
-                };
-                item.setTitle(&NSString::from_str(&title));
-                if let Some(submenu) = item.submenu() {
-                    update_items(&submenu, &entries);
-                }
+            self.add_entries(&menu, headers, &mut None);
+            self.ivars().mac.borrow_mut().groups_menu = Some((menu, names));
+            return;
+        }
+        // Closed submenus refresh on their next menuNeedsUpdate callback.
+        let open = self.ivars().mac.borrow().open_group.clone();
+        for (index, entry) in headers.into_iter().enumerate() {
+            let (Some(item), Entry::Menu { title, .. }) = (menu.itemAtIndex(index as isize), entry)
+            else {
+                continue;
+            };
+            item.setTitle(&NSString::from_str(&title));
+            if open.as_ref() != Some(&names[index]) {
+                continue;
+            }
+            if let Some(submenu) = item.submenu().filter(|menu| menu.numberOfItems() > 0) {
+                self.fill_choices(&submenu, &names[index]);
             }
         }
-        *shown = groups;
     }
     fn schedule_updates(&self) {
         update_ticks(self.ivars().app.emit.clone(), Duration::from_secs(10));
@@ -680,13 +716,76 @@ impl Delegate {
         let mac = self.ivars().mac.borrow();
         mac.window.as_ref().map(|w| w.native.clone())
     }
+    fn visible_names(&self) -> Vec<String> {
+        self.ivars()
+            .app
+            .ui
+            .borrow()
+            .groups
+            .iter()
+            .filter(|g| !g.hidden)
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    // AppKit can ask an old submenu to refresh after a profile switch.
+    // Only the status item's actual menu may replace the menu tree.
+    fn is_status_menu(&self, menu: &NSMenu) -> bool {
+        self.ivars()
+            .mac
+            .borrow()
+            .status_item
+            .as_ref()
+            .and_then(|item| item.menu(self.mtm()))
+            .is_some_and(|root| std::ptr::eq(&*root, menu))
+    }
+
+    fn group_for_menu(&self, menu: &NSMenu) -> Option<String> {
+        let mac = self.ivars().mac.borrow();
+        let (parent, names) = mac.groups_menu.as_ref()?;
+        let index = usize::try_from(parent.indexOfItemWithSubmenu(Some(menu))).ok()?;
+        names.get(index).cloned()
+    }
+
+    fn fill_choices(&self, menu: &NSMenu, name: &str) {
+        let ui = self.ivars().app.ui.borrow();
+        let Some(group) = ui.groups.iter().find(|g| g.name == name) else {
+            return;
+        };
+        let entries = GroupMenu::new(&ui).choices(group);
+        // Provider updates can replace members without changing the group size.
+        // Reuse an open menu only if every native action still targets the same node.
+        let same = menu.numberOfItems() == entries.len() as isize
+            && entries.iter().enumerate().skip(2).all(|(index, entry)| {
+                let Entry::Item {
+                    action: Some(action),
+                    ..
+                } = entry
+                else {
+                    return false;
+                };
+                menu.itemAtIndex(index as isize)
+                    .and_then(|item| item.representedObject())
+                    .and_then(|s| s.downcast::<NSString>().ok())
+                    .and_then(|s| serde_json::from_str::<Action>(&s.to_string()).ok())
+                    .as_ref()
+                    == Some(action)
+            });
+        if same {
+            update_items(menu, &entries);
+        } else {
+            menu.removeAllItems();
+            self.add_entries(menu, entries, &mut None);
+        }
+    }
+
     /// Called by menuNeedsUpdate: just before the status menu opens.
     fn fill_menu(&self, menu: &NSMenu) {
         let entries = self.ivars().app.menu(login_status());
         menu.removeAllItems();
         let mut groups_menu = None;
         self.add_entries(menu, entries, &mut groups_menu);
-        let groups = self.ivars().app.ui.borrow().groups.clone();
+        let groups = self.visible_names();
         self.ivars().mac.borrow_mut().groups_menu = groups_menu.map(|menu| (menu, groups));
     }
     fn add_entries(
@@ -758,7 +857,11 @@ impl Delegate {
                 } => {
                     let submenu = NSMenu::new(mtm);
                     submenu.setAutoenablesItems(false);
-                    self.add_entries(&submenu, entries, groups_menu);
+                    if entries.is_empty() {
+                        submenu.setDelegate(Some(ProtocolObject::from_ref(self)));
+                    } else {
+                        self.add_entries(&submenu, entries, groups_menu);
+                    }
                     let parent = self.item(&title, None, true, false);
                     parent.setSubmenu(Some(&submenu));
                     menu.addItem(&parent);
@@ -1148,8 +1251,8 @@ fn set_title(item: &NSMenuItem, title: &str, detail: Option<&str>, tab: f64) {
 fn tab_location(entries: &[Entry]) -> f64 {
     let width = |text: &str| menu_text(text, None).size().width;
     let mut title_width: f64 = 0.0;
-    // Delays are u16, so this covers every result as well as the CJK timeout label.
-    let mut detail_width = width("65535 ms").max(width("超时"));
+    // Delays are u16, so this covers every result as well as the CJK failure label.
+    let mut detail_width = width("65535 ms").max(width("失败"));
     for entry in entries {
         if let Entry::Item {
             title,

@@ -36,6 +36,13 @@ const BUILTIN_POLICIES: &[&str] = &[
 ];
 /// The log level when the profile sets none, mihomo's own default.
 const DEFAULT_LOG_LEVEL: &str = "info";
+const TUN_NAMESERVERS: [&str; 2] = ["223.5.5.5", "1.1.1.1"];
+// MESL's full profiles include these DoH endpoints. Node-only exports can omit them.
+const MESL_DOMAINS: [&str; 2] = ["911-gt2-rs.com", "911-gt3-rs.com"];
+const MESL_NAMESERVERS: [&str; 2] = [
+    "https://zone.rlose.com:39933/api-query#DIRECT",
+    "https://radar.rlose.com/api-query#DIRECT",
+];
 
 pub const GEO_NAMES: &[&str] = &[
     "geoip.dat",
@@ -90,12 +97,19 @@ impl Settings {
     pub fn load() -> Self {
         let path = home().join("settings.json");
         let mut settings = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                // The next save would replace a damaged file, and with it every subscription
-                // link and node choice; keep it for the user to recover them.
-                let _ = fs::rename(&path, home().join("settings.damaged.json"));
-                Settings::default()
-            }),
+            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
+                .ok()
+                .filter(|s| validate_profile_name(&s.profile_name).is_ok())
+                .unwrap_or_else(|| {
+                    // The next save would replace a damaged file, and with it every subscription
+                    // link and node choice; keep it for the user to recover them.
+                    let mut backup = home().join("settings.damaged.json");
+                    if backup.exists() {
+                        backup = home().join(format!("settings.damaged-{}.json", Uuid::new_v4()));
+                    }
+                    let _ = fs::rename(&path, backup);
+                    Settings::default()
+                }),
             Err(_) => Settings::default(),
         };
         migrate_profile(&mut settings);
@@ -110,6 +124,7 @@ impl Settings {
         )
     }
     pub fn validate(&self) -> Result<()> {
+        validate_profile_name(&self.profile_name)?;
         let ports = [self.proxy_port, self.controller_port, self.dns_port];
         ensure!(
             ports.iter().all(|p| *p >= 1024)
@@ -138,26 +153,77 @@ impl Settings {
     }
     /// Deletes the active profile's copy and activates the first remaining profile.
     pub fn remove_profile(&mut self) -> Result<()> {
-        match fs::remove_file(profile_path(&self.profile_name)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).context("无法删除配置文件");
-            }
-            _ => {}
-        }
-        self.selections.clear();
-        self.subscriptions.remove(&self.profile_name);
-        let next = profiles()
+        let mut next = self.clone();
+        next.selections.clear();
+        next.profile_selections.remove(&self.profile_name);
+        next.subscriptions.remove(&self.profile_name);
+        let name = profiles()
             .into_iter()
-            .next()
+            .find(|name| name != &self.profile_name)
             .unwrap_or_else(|| Settings::default().profile_name);
-        self.switch_profile(&next);
-        self.save()
+        next.switch_profile(&name);
+        next.save_profile_change(&self.profile_name, None, false)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Save the profile and its settings together. In particular, never leave a
+    /// replaced local file attached to its old subscription when settings fail.
+    pub fn save_profile_change(
+        &self,
+        name: &str,
+        yaml: Option<&str>,
+        backup: bool,
+    ) -> Result<bool> {
+        self.validate()?;
+        validate_profile_name(name)?;
+        let path = profile_path(name);
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法读取原配置"),
+        };
+        if previous.as_deref() == yaml.map(str::as_bytes) {
+            self.save()?;
+            return Ok(false);
+        }
+        if let Some(bytes) = previous.as_deref().filter(|_| backup) {
+            let backups = home().join("Backups").join("Subscriptions");
+            private_dir(&backups)?;
+            private_write(&backups.join(format!("{name}.yaml")), bytes)
+                .context("备份旧配置失败，已保留当前配置")?;
+        }
+        if let Some(yaml) = yaml {
+            store_profile(name, yaml)?;
+        } else {
+            fs::remove_file(&path).context("无法删除配置文件")?;
+        }
+        if let Err(error) = self.save() {
+            let restore = match previous {
+                Some(bytes) => private_write(&path, &bytes),
+                None => fs::remove_file(&path).map_err(Into::into),
+            };
+            restore.with_context(|| format!("保存设置失败（{error}），恢复原配置也失败了"))?;
+            return Err(error).context("保存设置失败，已恢复原配置");
+        }
+        Ok(true)
     }
 }
 
 /// Imported profiles, one YAML copy each, named after the profile.
 pub fn profiles_dir() -> PathBuf {
     home().join("Profiles")
+}
+fn validate_profile_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.contains(['/', '\\', '\0'])
+            && Path::new(name)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+        "配置名不能包含路径。"
+    );
+    Ok(())
 }
 pub fn profile_path(name: &str) -> PathBuf {
     profiles_dir().join(format!("{name}.yaml"))
@@ -181,12 +247,11 @@ fn list_profiles(directory: &Path) -> Vec<String> {
     names.sort();
     names
 }
+pub const PROFILE_NAME_BYTES: usize = 200;
 /// A profile name that is also a file name: no path separators or characters Windows
 /// forbids, on Windows no device name such as `CON` or `nul.backup`, and short enough for
 /// the file name limit once `.yaml` is added.
 pub fn profile_name(name: &str) -> String {
-    /// Bytes, below the 255 that file systems allow for one name.
-    const MAX_BYTES: usize = 200;
     let mut name: String = name
         .trim()
         .chars()
@@ -198,8 +263,8 @@ pub fn profile_name(name: &str) -> String {
             }
         })
         .collect();
-    if name.len() > MAX_BYTES {
-        let mut end = MAX_BYTES;
+    if name.len() > PROFILE_NAME_BYTES {
+        let mut end = PROFILE_NAME_BYTES;
         while !name.is_char_boundary(end) {
             end -= 1;
         }
@@ -239,7 +304,8 @@ fn migrate_profile(settings: &mut Settings) {
         return;
     }
     let name = profile_name(&settings.profile_name);
-    if private_dir(&profiles_dir()).is_ok()
+    if !profile_path(&name).exists()
+        && private_dir(&profiles_dir()).is_ok()
         && fs::rename(&legacy, profile_path(&name)).is_ok()
         && name != settings.profile_name
     {
@@ -363,27 +429,66 @@ pub fn parse(yaml: &str) -> Result<Value> {
         mapping.contains_key("proxies") || mapping.contains_key("proxy-providers"),
         "配置缺少 proxies 或 proxy-providers。"
     );
+    for key in ["proxies", "proxy-groups", "rules"] {
+        if let Some(value) = mapping.get(key).filter(|v| !v.is_null()) {
+            ensure!(value.is_sequence(), "{key} 必须是 YAML 列表。");
+        }
+    }
+    for key in ["proxy-providers", "rule-providers", "dns", "tun", "profile"] {
+        if let Some(value) = mapping.get(key).filter(|v| !v.is_null()) {
+            ensure!(value.is_mapping(), "{key} 必须是 YAML 对象。");
+        }
+    }
     Ok(root)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub proxies: usize,
-    pub groups: Vec<String>,
+    pub providers: usize,
+    pub groups: usize,
     pub rules: usize,
 }
+impl Summary {
+    pub fn from_root(root: &Value) -> Self {
+        Self {
+            proxies: root["proxies"].as_sequence().map_or(0, Vec::len),
+            providers: root["proxy-providers"].as_mapping().map_or(0, Mapping::len),
+            groups: root["proxy-groups"].as_sequence().map_or(0, Vec::len),
+            rules: root["rules"].as_sequence().map_or(0, Vec::len),
+        }
+    }
+
+    /// A provider may intentionally switch formats. Let the user decide before
+    /// replacing a full routing profile with a significantly simpler one.
+    pub fn needs_review(self, next: Self) -> bool {
+        (self.proxies + self.providers > 0 && next.proxies + next.providers == 0)
+            || (self.groups > 0 && next.groups == 0)
+            || (self.rules > 0 && next.rules == 0)
+            || (next.groups < self.groups.div_ceil(2) && next.rules < self.rules.div_ceil(2))
+    }
+}
+
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 个节点", self.proxies)?;
+        if self.providers > 0 {
+            write!(f, " · {} 个节点提供者", self.providers)?;
+        }
+        write!(f, " · {} 个策略组 · {} 条规则", self.groups, self.rules)
+    }
+}
+
 pub fn summary(yaml: &str) -> Result<Summary> {
-    let root = parse(yaml)?;
-    Ok(Summary {
-        proxies: root["proxies"].as_sequence().map_or(0, Vec::len),
-        groups: root["proxy-groups"]
-            .as_sequence()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g["name"].as_str().map(str::to_owned))
-            .collect(),
-        rules: root["rules"].as_sequence().map_or(0, Vec::len),
-    })
+    Ok(Summary::from_root(&parse(yaml)?))
+}
+fn group_names(root: &Value) -> Vec<String> {
+    root["proxy-groups"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| name_of(&g["name"]))
+        .collect()
 }
 fn set(map: &mut Mapping, key: &str, value: impl Into<Value>) {
     map.insert(key.into(), value.into());
@@ -404,6 +509,8 @@ pub fn runtime(yaml: &str, settings: &Settings, secret: &str) -> Result<String> 
 }
 /// A runtime config and what FlowBar changed in the profile to make the core load it.
 pub struct Runtime {
+    pub groups: Vec<String>,
+    pub provider_groups: std::collections::HashSet<String>,
     pub yaml: String,
     /// One line per kind of repair, for the session log and the connection progress.
     pub notes: Vec<String>,
@@ -438,7 +545,10 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         key.as_str()
             .is_none_or(|key| !key.ends_with("-server") && !key.ends_with("-config"))
     });
-    let notes = repair(map);
+    let mut notes = repair(map);
+    // mihomo stores choices by group name in the shared data directory.
+    // FlowBar already restores them per profile, including the GLOBAL selector.
+    set(section(map, "profile")?, "store-selected", false);
     set(map, "mixed-port", settings.proxy_port);
     for name in ["port", "socks-port", "redir-port", "tproxy-port"] {
         set(map, name, 0);
@@ -496,19 +606,125 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
             set(tun, "strict-route", true);
         }
     }
+    if repair_mesl_dns(map, settings.tun)? {
+        notes.push(
+            "已为 MESL 节点域名启用专用 DNS。若整组仍然失败，请更新订阅以获取最新节点。".into(),
+        );
+    }
     let dns = section(map, "dns")?;
     set(dns, "listen", format!("127.0.0.1:{}", settings.dns_port));
     set(dns, "ipv6", settings.ipv6);
     if settings.tun {
         set(dns, "enable", true);
-        dns.entry(Value::from("nameserver"))
-            .or_insert(serde_yaml_ng::to_value(["223.5.5.5", "1.1.1.1"])?);
+        if !has_dns_setting(dns, "nameserver") {
+            set(dns, "nameserver", serde_yaml_ng::to_value(TUN_NAMESERVERS)?);
+        }
+    }
+    let mut provider_groups = std::collections::HashSet::new();
+    if root["proxy-providers"]
+        .as_mapping()
+        .is_some_and(|m| !m.is_empty())
+    {
+        for group in root["proxy-groups"].as_sequence().into_iter().flatten() {
+            if group["use"].as_sequence().is_some_and(|v| !v.is_empty())
+                || group["include-all"].as_bool() == Some(true)
+                || group["include-all-providers"].as_bool() == Some(true)
+            {
+                if let Some(name) = name_of(&group["name"]) {
+                    provider_groups.insert(name);
+                }
+            }
+        }
+        provider_groups.insert("GLOBAL".into());
     }
     Ok(Runtime {
+        provider_groups,
+        groups: group_names(&root),
         yaml: serde_yaml_ng::to_string(&root)?,
         notes,
     })
 }
+
+// Exporters sometimes emit empty lists, empty policy maps or null keys.
+fn has_dns_setting(dns: &Mapping, key: &str) -> bool {
+    match dns.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::Mapping(m)) => !m.is_empty(),
+        Some(Value::Sequence(v)) => !v.is_empty(),
+        _ => true,
+    }
+}
+
+/// Only fill in missing DNS settings. Never send website lookups or other
+/// providers' server names to MESL, even when the profile mixes providers.
+fn repair_mesl_dns(map: &mut Mapping, tun: bool) -> Result<bool> {
+    let Some(proxies) = map.get("proxies").and_then(Value::as_sequence) else {
+        return Ok(false);
+    };
+    let mut policy = Mapping::new();
+    for domain in MESL_DOMAINS {
+        let suffix = format!(".{domain}");
+        if proxies
+            .iter()
+            .filter_map(|p| p["server"].as_str())
+            .any(|server| {
+                server
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+                    .ends_with(&suffix)
+            })
+        {
+            set(
+                &mut policy,
+                &format!("+.{domain}"),
+                serde_yaml_ng::to_value(MESL_NAMESERVERS)?,
+            );
+        }
+    }
+    if policy.is_empty() {
+        return Ok(false);
+    }
+    let dns = section(map, "dns")?;
+    if (!tun && dns.get("enable").and_then(Value::as_bool) == Some(false))
+        || has_dns_setting(dns, "proxy-server-nameserver")
+    {
+        return Ok(false);
+    }
+    // mihomo ignores a node policy without a base resolver. If the profile
+    // supplied its own MESL policy, activate that exact policy without replacing it.
+    let has_mesl_policy = dns
+        .get("proxy-server-nameserver-policy")
+        .and_then(Value::as_mapping)
+        .is_some_and(|existing| policy.keys().any(|key| existing.contains_key(key)));
+    if !has_mesl_policy
+        && [
+            "nameserver",
+            "nameserver-policy",
+            "proxy-server-nameserver-policy",
+            "fallback",
+        ]
+        .iter()
+        .any(|key| has_dns_setting(dns, key))
+    {
+        return Ok(false);
+    }
+    let base = if has_dns_setting(dns, "nameserver") {
+        dns["nameserver"].clone()
+    } else if tun {
+        serde_yaml_ng::to_value(TUN_NAMESERVERS)?
+    } else {
+        serde_yaml_ng::to_value(["system"])?
+    };
+    set(dns, "enable", true);
+    set(dns, "nameserver", base.clone());
+    set(dns, "proxy-server-nameserver", base);
+    if !has_mesl_policy {
+        set(dns, "proxy-server-nameserver-policy", policy);
+    }
+    Ok(true)
+}
+
 /// The names mihomo accepts as a TUN device on macOS: `utun` and a number.
 #[cfg(any(target_os = "macos", test))]
 fn valid_utun(device: &str) -> bool {
@@ -517,7 +733,7 @@ fn valid_utun(device: &str) -> bool {
         .is_some_and(|index| !index.is_empty() && index.parse::<i16>().is_ok())
 }
 
-fn name_of(value: &Value) -> Option<String> {
+pub(crate) fn name_of(value: &Value) -> Option<String> {
     match value {
         Value::String(name) => Some(name.clone()),
         Value::Number(number) => Some(number.to_string()),
@@ -808,9 +1024,7 @@ fn bypass_proxy_servers(map: &mut Mapping) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub fn dns_port(yaml: &str) -> Result<u16> {
-    let root = parse(yaml)?;
+pub fn dns_port(root: &Value) -> Result<u16> {
     let listen = root["dns"]["listen"].as_str().context("DNS 监听地址无效")?;
     let port: u16 = listen.rsplit(':').next().unwrap_or_default().parse()?;
     ensure!(port >= 1024, "DNS 监听端口无效。");
@@ -869,6 +1083,7 @@ pub fn copy_providers(yaml: &str, source: &Path, destination: &Path) -> Result<(
 }
 /// Saves a profile's YAML, which the caller has checked, as the named profile's copy.
 pub fn store_profile(name: &str, yaml: &str) -> Result<()> {
+    validate_profile_name(name)?;
     private_dir(&home())?;
     private_dir(&profiles_dir())?;
     private_write(&profile_path(name), yaml.as_bytes())
@@ -894,14 +1109,13 @@ pub fn import_profile(source: &Path, name: Option<&str>) -> Result<Settings> {
             .map(str::to_owned)
             .unwrap_or_else(|| source.file_stem().unwrap().to_string_lossy().into()),
     );
-    store_profile(&name, &yaml)?;
     // A local file replaces the profile's content, so its subscription would overwrite it.
     settings.subscriptions.remove(&name);
     settings.switch_profile(&name);
     // The new copy may have renamed its groups and nodes.
     settings.selections.clear();
     settings.mode = "rule".into();
-    settings.save()?;
+    settings.save_profile_change(&name, Some(&yaml), false)?;
     Ok(settings)
 }
 
@@ -929,6 +1143,132 @@ mod tests {
         );
     }
     #[test]
+    fn only_flowbar_restores_selected_nodes_and_provider_members_can_arrive_late() {
+        let yaml = "proxies: []
+profile: {store-selected: true, store-fake-ip: true}
+proxy-providers: {sub: {type: file, path: ./sub.yaml}}
+proxy-groups:
+  - {name: local, type: select, proxies: [DIRECT]}
+  - {name: remote, type: select, use: [sub]}
+  - {name: auto, type: select, include-all-providers: true}";
+        let rendered = render(yaml, &Settings::default(), "secret").unwrap();
+        assert_eq!(
+            rendered.provider_groups,
+            ["remote".into(), "auto".into(), "GLOBAL".into()].into()
+        );
+        let root = parse(&rendered.yaml).unwrap();
+        assert_eq!(root["profile"]["store-selected"].as_bool(), Some(false));
+        assert_eq!(root["profile"]["store-fake-ip"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn missing_mesl_dns_is_scoped_to_node_lookups_in_both_modes() {
+        let yaml = "proxies:
+  - {name: A, server: A.911-GT2-RS.com.}
+  - {name: B, server: b.911-gt2-rs.com}
+  - {name: C, server: sub.c.911-gt3-rs.com}
+  - {name: other, server: example.org}
+dns:
+  default-nameserver: [9.9.9.9]
+";
+        for tun in [false, true] {
+            let settings = Settings {
+                tun,
+                ..Settings::default()
+            };
+            let rendered = render(yaml, &settings, "secret").unwrap();
+            assert_eq!(rendered.notes.len(), 1);
+            assert!(rendered.notes[0].contains("MESL"));
+            let root = parse(&rendered.yaml).unwrap();
+            assert_eq!(root["proxies"], parse(yaml).unwrap()["proxies"]);
+            let dns = &root["dns"];
+            assert_eq!(dns["enable"].as_bool(), Some(true));
+            assert_eq!(dns["default-nameserver"][0].as_str(), Some("9.9.9.9"));
+            let base = if tun {
+                vec!["223.5.5.5", "1.1.1.1"]
+            } else {
+                vec!["system"]
+            };
+            assert_eq!(dns["nameserver"], serde_yaml_ng::to_value(base).unwrap());
+            assert_eq!(dns["proxy-server-nameserver"], dns["nameserver"]);
+            assert!(dns["nameserver-policy"].is_null());
+            let policy = &dns["proxy-server-nameserver-policy"];
+            assert_eq!(policy.as_mapping().unwrap().len(), 2);
+            for key in ["+.911-gt2-rs.com", "+.911-gt3-rs.com"] {
+                assert_eq!(
+                    policy[key],
+                    serde_yaml_ng::to_value(MESL_NAMESERVERS).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_dns_fields_and_policy_without_base_are_repaired() {
+        let source = "proxies: [{name: test, server: probe.911-gt2-rs.com}]\ndns:\n";
+        for tun in [false, true] {
+            let settings = Settings {
+                tun,
+                ..Settings::default()
+            };
+            let yaml = format!(
+                "{source}  nameserver: []\n  nameserver-policy: {{}}\n  proxy-server-nameserver: null\n  proxy-server-nameserver-policy: {{}}\n  fallback: []"
+            );
+            let dns = &parse(&runtime(&yaml, &settings, "test").unwrap()).unwrap()["dns"];
+            assert_eq!(dns["enable"].as_bool(), Some(true));
+            assert_eq!(
+                dns["proxy-server-nameserver-policy"]["+.911-gt2-rs.com"],
+                serde_yaml_ng::to_value(MESL_NAMESERVERS).unwrap()
+            );
+            let yaml = format!(
+                "{source}  nameserver: [9.9.9.9]\n  proxy-server-nameserver-policy: {{'+.911-gt2-rs.com': [127.0.0.1:5353], '+.other.test': [127.0.0.1:5555]}}"
+            );
+            let original = parse(&yaml).unwrap();
+            let dns = &parse(&runtime(&yaml, &settings, "test").unwrap()).unwrap()["dns"];
+            assert_eq!(
+                dns["proxy-server-nameserver"],
+                original["dns"]["nameserver"]
+            );
+            assert_eq!(
+                dns["proxy-server-nameserver-policy"],
+                original["dns"]["proxy-server-nameserver-policy"]
+            );
+        }
+    }
+
+    #[test]
+    fn mesl_dns_preserves_explicit_resolvers_and_ignores_lookalikes() {
+        let settings = Settings {
+            tun: false,
+            ..Settings::default()
+        };
+        for dns in [
+            "enable: false",
+            "nameserver: [9.9.9.9]",
+            "proxy-server-nameserver: [9.9.9.9]",
+            "nameserver-policy: {'+.com': 9.9.9.9}",
+            "proxy-server-nameserver-policy: {'+.com': 9.9.9.9}",
+            "fallback: [9.9.9.9]",
+        ] {
+            let yaml =
+                format!("proxies: [{{name: A, server: node.911-gt2-rs.com}}]\ndns:\n  {dns}");
+            let rendered = render(&yaml, &settings, "secret").unwrap();
+            assert!(rendered.notes.is_empty());
+            let root = parse(&rendered.yaml).unwrap();
+            let original = parse(&yaml).unwrap();
+            for (key, value) in original["dns"].as_mapping().unwrap() {
+                assert_eq!(&root["dns"][key], value);
+            }
+        }
+        let yaml = "proxies:
+  - {name: MESL, server: not911-gt2-rs.com}
+  - {name: other, server: a.911-gt3-rs.com.example.org}";
+        let rendered = render(yaml, &Settings::default(), "secret").unwrap();
+        assert!(rendered.notes.is_empty());
+        assert!(parse(&rendered.yaml).unwrap()["dns"]["proxy-server-nameserver-policy"].is_null());
+    }
+
+    #[test]
     fn tun_retains_exclusions_and_uses_selected_dns_port() {
         let output = runtime(FIXTURE, &Settings::default(), "secret").unwrap();
         let root = parse(&output).unwrap();
@@ -937,7 +1277,7 @@ mod tests {
             root["tun"]["route-exclude-address"][0].as_str(),
             Some("192.168.1.0/24")
         );
-        assert_eq!(dns_port(&output).unwrap(), 15353);
+        assert_eq!(dns_port(&root).unwrap(), 15353);
     }
     #[test]
     fn ipv6_stays_off_unless_enabled() {
@@ -1230,6 +1570,42 @@ mod tests {
         assert!(settings.tun);
     }
     #[test]
+    fn failed_settings_write_rolls_back_profile_changes() {
+        let temporary = tempfile::tempdir().unwrap();
+        TEST_HOME.with(|root| *root.borrow_mut() = Some(temporary.path().into()));
+        let mut settings = Settings {
+            profile_name: "work".into(),
+            ..Settings::default()
+        };
+        settings.selections.insert("group".into(), "node".into());
+        let old = "proxies: []";
+        store_profile("work", old).unwrap();
+        // Force the atomic rename to fail even under an administrator account.
+        fs::create_dir(home().join("settings.json")).unwrap();
+        assert!(
+            settings
+                .save_profile_change("work", Some("new"), true)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(profile_path("work")).unwrap(), old);
+        assert_eq!(
+            fs::read_to_string(home().join("Backups/Subscriptions/work.yaml")).unwrap(),
+            old
+        );
+        assert!(
+            settings
+                .save_profile_change("new", Some("new"), false)
+                .is_err()
+        );
+        assert!(!profile_path("new").exists());
+        assert!(settings.remove_profile().is_err());
+        assert_eq!(fs::read_to_string(profile_path("work")).unwrap(), old);
+        assert_eq!(settings.profile_name, "work");
+        assert_eq!(settings.selections["group"], "node");
+        assert!(store_profile("../escape", old).is_err());
+        TEST_HOME.with(|root| *root.borrow_mut() = None);
+    }
+    #[test]
     fn damaged_settings_are_kept_aside_instead_of_overwritten() {
         let temporary = tempfile::tempdir().unwrap();
         TEST_HOME.with(|home| *home.borrow_mut() = Some(temporary.path().into()));
@@ -1242,11 +1618,60 @@ mod tests {
             fs::read_to_string(temporary.path().join("settings.damaged.json")).unwrap(),
             damaged
         );
+        let invalid = r#"{"profileName":"../escape"}"#;
+        fs::write(home().join("settings.json"), invalid).unwrap();
+        assert_eq!(
+            Settings::load().profile_name,
+            Settings::default().profile_name
+        );
+        assert_eq!(
+            fs::read_to_string(home().join("settings.damaged.json")).unwrap(),
+            damaged
+        );
+        assert!(fs::read_dir(home()).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.damaged-")
+                && fs::read_to_string(e.path()).unwrap() == invalid
+        }));
+        settings.save().unwrap();
         // A readable file loads as before.
         assert_eq!(Settings::load().profile_name, settings.profile_name);
         assert!(temporary.path().join("settings.damaged.json").exists());
         TEST_HOME.with(|home| *home.borrow_mut() = None);
     }
+    #[test]
+    fn migration_does_not_overwrite_an_existing_profile() {
+        let temporary = tempfile::tempdir().unwrap();
+        TEST_HOME.with(|home| *home.borrow_mut() = Some(temporary.path().into()));
+        store_profile("mine", "proxies: []").unwrap();
+        fs::write(home().join("profile.yaml"), "older").unwrap();
+        let mut settings = Settings {
+            profile_name: "mine".into(),
+            ..Settings::default()
+        };
+        migrate_profile(&mut settings);
+        assert_eq!(
+            fs::read_to_string(profile_path("mine")).unwrap(),
+            "proxies: []"
+        );
+        assert_eq!(
+            fs::read_to_string(home().join("profile.yaml")).unwrap(),
+            "older"
+        );
+        TEST_HOME.with(|home| *home.borrow_mut() = None);
+    }
+
+    #[test]
+    fn runtime_reports_group_order_after_repairs() {
+        let yaml = "proxies: []\nproxy-groups:\n  - {name: 1, type: select, proxies: [DIRECT]}\n  - {name: empty, type: select, proxies: [gone]}";
+        assert_eq!(group_names(&parse(yaml).unwrap()), ["1", "empty"]);
+        assert_eq!(
+            render(yaml, &Settings::default(), "secret").unwrap().groups,
+            ["1"]
+        );
+    }
+
     #[test]
     fn profiles_keep_their_own_node_choices() {
         let mut settings = Settings {

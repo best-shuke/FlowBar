@@ -288,6 +288,7 @@ struct Colors {
 struct Popup {
     actions: Vec<Action>,
     groups: HMENU,
+    group_actions: Option<usize>,
 }
 
 impl Shell for Win {
@@ -303,11 +304,12 @@ impl Shell for Win {
             let mut popup = Popup {
                 actions: vec![],
                 groups: null_mut(),
+                group_actions: None,
             };
             for entry in self.app.group_entries() {
                 append(menu, &entry, &mut popup);
             }
-            fn has_timeout(menu: HMENU) -> bool {
+            fn has_failure(menu: HMENU) -> bool {
                 for index in 0..unsafe { GetMenuItemCount(menu) } {
                     let mut label = [0u16; 1024];
                     let length = unsafe {
@@ -319,19 +321,19 @@ impl Shell for Win {
                             MF_BYPOSITION,
                         )
                     };
-                    if String::from_utf16_lossy(&label[..length as usize]).ends_with("\t超时") {
+                    if String::from_utf16_lossy(&label[..length as usize]).ends_with("\t失败") {
                         return true;
                     }
                     let child = unsafe { GetSubMenu(menu, index) };
-                    if !child.is_null() && has_timeout(child) {
+                    if !child.is_null() && has_failure(child) {
                         return true;
                     }
                 }
                 false
             }
-            let complete = has_timeout(menu);
+            let complete = has_failure(menu);
             unsafe { DestroyMenu(menu) };
-            assert!(complete, "native menu clipped or lost the timeout label");
+            assert!(complete, "native menu clipped or lost the failure label");
         }
     }
     fn render(&self) {
@@ -613,6 +615,7 @@ impl Win {
         let mut popup = Popup {
             actions: vec![],
             groups: null_mut(),
+            group_actions: None,
         };
         let menu = unsafe { CreatePopupMenu() };
         for entry in self.app.menu(login_status()) {
@@ -655,6 +658,10 @@ impl Win {
                 DeleteMenu(menu, 0, MF_BYPOSITION);
             }
         }
+        // Group actions are appended after all top-level actions. Reopening the
+        // submenu must not keep adding thousands of unreachable command IDs.
+        let start = *popup.group_actions.get_or_insert(popup.actions.len());
+        popup.actions.truncate(start);
         for entry in self.app.group_entries() {
             append(menu, &entry, popup);
         }
@@ -1150,11 +1157,12 @@ fn append(menu: HMENU, entry: &Entry, popup: &mut Popup) {
             groups,
         } => {
             let submenu = unsafe { CreatePopupMenu() };
-            for entry in entries {
-                append(submenu, entry, popup);
-            }
             if *groups {
                 popup.groups = submenu;
+            } else {
+                for entry in entries {
+                    append(submenu, entry, popup);
+                }
             }
             unsafe {
                 AppendMenuW(

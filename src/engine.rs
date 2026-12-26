@@ -25,21 +25,14 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub enum Event {
     Progress(String, String),
-    Ready(String, Vec<Group>),
+    Ready(String, Vec<Group>, Vec<String>),
     Stopped(String),
     Failed(String, String),
-    Groups(String, Vec<Group>),
+    Groups(String, u64, Vec<Group>),
     Mode(String, String),
-    Selection(String, String, String, Vec<Group>),
-    /// A group's latency test: each passing member's delay in milliseconds, and the groups
-    /// after it, since testing a url-test group can change its pick.
-    Delays(
-        String,
-        String,
-        Result<BTreeMap<String, u16>, String>,
-        Vec<Group>,
-    ),
-    Error(String),
+    Selection(String, String, String),
+    Delays(String, String, Result<BTreeMap<String, u16>, String>),
+    Error(String, String),
     Update(update::Event),
     Subscription(crate::subscription::Event),
 }
@@ -54,6 +47,7 @@ pub struct Run {
     pub(crate) command_pid: AtomicU32,
     /// The groups of the profile copy this connection loaded, in profile order.
     order: OnceLock<Vec<String>>,
+    worker: OnceLock<thread::Thread>,
 }
 impl Run {
     pub fn diagnostic(&self, message: impl AsRef<str>) {
@@ -63,11 +57,16 @@ impl Run {
         self.stage.clone()
     }
     pub fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.diagnostic("stop requested by user or application exit");
-        self.cancelled.store(true, Ordering::SeqCst);
         // Quit exits right after cancelling, before the worker thread can clean up.
         self.remove_config();
         let _ = config::private_write(&self.stage.join("stop"), &[]);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
         let pid = self.command_pid.load(Ordering::SeqCst);
         if pid > 1 {
             process::terminate(pid);
@@ -95,18 +94,9 @@ impl Run {
                 || (cfg!(unix) && status.core_pid.is_some_and(|pid| !process::alive(pid)))
         })
     }
-    /// Read once per connection: parsing a large profile on every menu refresh is slow, and
-    /// a subscription update may have replaced the file the core is still running.
-    pub fn group_order(&self) -> Vec<String> {
-        self.order
-            .get_or_init(|| {
-                fs::read_to_string(config::profile_path(&self.settings.profile_name))
-                    .ok()
-                    .and_then(|y| config::summary(&y).ok())
-                    .map(|s| s.groups)
-                    .unwrap_or_default()
-            })
-            .clone()
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        self.api
+            .groups(self.order.get().map(Vec::as_slice).unwrap_or_default())
     }
 }
 pub fn start(settings: Settings, emit: Emit) -> Result<Arc<Run>> {
@@ -136,10 +126,12 @@ pub fn start(settings: Settings, emit: Emit) -> Result<Arc<Run>> {
         cancelled: AtomicBool::new(false),
         command_pid: AtomicU32::new(0),
         order: OnceLock::new(),
+        worker: OnceLock::new(),
     });
     run.diagnostic(format!("session={} FlowBar={} os={} arch={} tun={} ipv6={} mode={} proxy_port={} controller_port={} dns_port={}", run.id, env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, run.settings.tun, run.settings.ipv6, run.settings.mode, run.settings.proxy_port, run.settings.controller_port, run.settings.dns_port));
     let background = run.clone();
     thread::spawn(move || {
+        let _ = background.worker.set(thread::current());
         background.prune();
         let started = Instant::now();
         let logged_emit: Emit = Arc::new({
@@ -194,6 +186,7 @@ pub fn start(settings: Settings, emit: Emit) -> Result<Arc<Run>> {
     Ok(run)
 }
 fn worker(run: &Run, emit: &Emit) -> Result<()> {
+    ensure!(!run.cancelled.load(Ordering::SeqCst), "操作已取消");
     if run.settings.tun {
         ensure!(
             !verge_running()?,
@@ -205,11 +198,11 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("请先导入完整的 YAML 配置。"))?;
     let config::Runtime {
         yaml: runtime,
+        groups,
+        provider_groups,
         notes,
     } = config::render(&yaml, &run.settings, &run.api.secret)?;
-    let _ = run
-        .order
-        .set(config::summary(&yaml).map(|s| s.groups).unwrap_or_default());
+    let _ = run.order.set(groups);
     for note in &notes {
         run.diagnostic(format!("profile repaired: {note}"));
     }
@@ -220,6 +213,7 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         ));
     }
     let config_file = run.stage.join("config.yaml");
+    ensure!(!run.cancelled.load(Ordering::SeqCst), "操作已取消");
     config::private_write(&config_file, runtime.as_bytes())?;
     let data = config::home().join("Data");
     config::private_dir(&data)?;
@@ -362,27 +356,52 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
     run.remove_config();
     // A saved choice may name a node or group the profile no longer has; the UI forgets those
     // once it sees the groups.
-    let order = run.group_order();
-    let available = run.api.groups(&order).unwrap_or_default();
+    let mut groups = match run.groups() {
+        Ok(groups) => groups,
+        Err(error) => {
+            run.diagnostic(format!("reading groups failed, retrying: {error:#}"));
+            thread::sleep(Duration::from_millis(200));
+            run.groups()
+                .map_err(|error| anyhow::anyhow!("无法读取策略组：{error:#}"))?
+        }
+    };
+    let mut obsolete = Vec::new();
     for (group, choice) in &run.settings.selections {
-        if !selectable(&available, group, choice) {
+        if run.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if !selectable(&groups, group, choice) {
+            // A temporarily unavailable provider must not erase a preference.
+            if !groups.is_empty() && !provider_groups.contains(group) {
+                obsolete.push(group.clone());
+            }
             run.diagnostic(format!(
-                "skip stale selection group={group:?} choice={choice:?}"
+                "skip unavailable selection group={group:?} choice={choice:?}"
             ));
             continue;
         }
+        let Some(item) = groups.iter_mut().find(|item| item.name == *group) else {
+            continue;
+        };
+        if item.current == *choice {
+            continue;
+        }
         let result = run.api.select(group, choice);
+        if result.is_ok() {
+            item.current.clone_from(choice);
+        }
         run.diagnostic(format!(
             "restore selection group={group:?} choice={choice:?}: {result:?}"
         ));
     }
-    let groups = run.api.groups(&order).unwrap_or(available);
-    run.diagnostic(format!(
-        "controller ready; {} groups; status_path={}",
-        groups.len(),
-        run.status_path.display()
-    ));
-    emit(Event::Ready(run.id.clone(), groups));
+    if !run.cancelled.load(Ordering::SeqCst) {
+        run.diagnostic(format!(
+            "controller ready; {} groups; status_path={}",
+            groups.len(),
+            run.status_path.display()
+        ));
+        emit(Event::Ready(run.id.clone(), groups, obsolete));
+    }
     loop {
         if run.cancelled.load(Ordering::SeqCst) {
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -402,7 +421,7 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         if let Some(helper) = helper.as_mut() {
             ensure!(helper.0.try_wait()?.is_none(), "内核监督进程已退出。");
         }
-        thread::sleep(Duration::from_secs(1));
+        thread::park_timeout(Duration::from_secs(1));
     }
 }
 
@@ -467,34 +486,41 @@ fn validation_error(log: &str, data: &Path, fallback: &str) -> String {
 pub(crate) fn selectable(groups: &[Group], group: &str, choice: &str) -> bool {
     groups
         .iter()
-        .any(|g| g.name == group && g.choices.iter().any(|c| c == choice))
+        .any(|g| g.name == group && g.selectable() && g.choices.iter().any(|c| c == choice))
 }
 /// The last error mihomo logged, in its own words. Its log lines read
 /// `time="…" level=error msg="…"`, with the message quoted Go-style.
 fn core_error(log: &str) -> Option<String> {
-    log.lines().rev().find_map(|line| {
-        let level = ["level=error", "level=fatal"]
-            .iter()
-            .any(|marker| line.contains(marker));
-        if !level {
-            return None;
-        }
-        let quoted = &line[line.find("msg=\"")? + 5..];
-        let mut message = String::new();
-        let mut characters = quoted.chars();
-        while let Some(c) = characters.next() {
-            match c {
-                '"' => break,
-                '\\' => match characters.next()? {
-                    'n' | 't' => message.push(' '),
-                    other => message.push(other),
-                },
-                c => message.push(c),
+    log.lines()
+        .rev()
+        .find_map(|line| {
+            let level = ["level=error", "level=fatal"]
+                .iter()
+                .any(|marker| line.contains(marker));
+            if !level {
+                return None;
             }
-        }
-        let message = message.trim().to_owned();
-        (!message.is_empty()).then_some(message)
-    })
+            let quoted = &line[line.find("msg=\"")? + 5..];
+            let mut message = String::new();
+            let mut characters = quoted.chars();
+            while let Some(c) = characters.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match characters.next()? {
+                        'n' | 't' => message.push(' '),
+                        other => message.push(other),
+                    },
+                    c => message.push(c),
+                }
+            }
+            let message = message.trim().to_owned();
+            (!message.is_empty()).then_some(message)
+        })
+        .or_else(|| {
+            log.lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("FlowBar: ").map(str::to_owned))
+        })
 }
 /// A failure's first line names its cause; a long one continues below, where the dialog
 /// shows it in full.
@@ -667,6 +693,7 @@ mod validation_tests {
             cancelled: AtomicBool::new(false),
             command_pid: AtomicU32::new(0),
             order: OnceLock::new(),
+            worker: OnceLock::new(),
         };
         assert!(!run.core_ended());
         let parent = std::process::id();
@@ -749,6 +776,7 @@ configuration file config.yaml test failed"#;
         let groups = [Group {
             name: "代理".into(),
             kind: "Selector".into(),
+            hidden: false,
             current: "东京".into(),
             choices: vec!["东京".into(), "DIRECT".into()],
         }];

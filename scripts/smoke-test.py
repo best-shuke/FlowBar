@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import platform
 import socket
+import socketserver
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM = platform.system()
@@ -110,6 +112,111 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+class LocalDns(socketserver.BaseRequestHandler):
+    """Answer a single uncompressed A question with loopback and record its name."""
+    def handle(self):
+        packet, sock = self.request
+        end = packet.index(0, 12)
+        labels = []
+        at = 12
+        while at < end:
+            size = packet[at]
+            labels.append(packet[at + 1:at + 1 + size].decode('ascii').lower())
+            at += 1 + size
+        self.server.queries.add('.'.join(labels))
+        answer = b''
+        if packet[end + 1:end + 5] == b'\x00\x01\x00\x01':
+            answer = b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\x7f\x00\x00\x01'
+        header = packet[:2] + b'\x81\x80\x00\x01' + bytes([0, int(bool(answer))]) + bytes(4)
+        sock.sendto(header + packet[12:end + 5] + answer, self.client_address)
+
+
+class MockProxy(Handler):
+    # Terminate the tunnel here. Never forward a test request to the internet.
+    def do_CONNECT(self):
+        self.send_response_only(200, 'Connection established')
+        self.end_headers()
+        self.close_connection = False
+
+
+def check_resolvers(temp):
+    # Keep FlowBar's generated routing policy intact but substitute local resolvers.
+    with (socketserver.UDPServer(('127.0.0.1', 0), LocalDns) as dedicated,
+          socketserver.UDPServer(('127.0.0.1', 0), LocalDns) as ordinary,
+          http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockProxy) as proxy):
+        for service in (ordinary, dedicated, proxy):
+            service.queries = set()
+            threading.Thread(target=service.serve_forever, args=(.05,), daemon=True).start()
+        try:
+            fixture = temp / 'dns-routing.yaml'
+            fixture.write_text(f'''proxies:
+  - {{name: mesl, type: http, server: probe.911-gt2-rs.com, port: {proxy.server_port}}}
+  - {{name: other, type: http, server: ordinary.invalid, port: {proxy.server_port}}}
+dns:
+  nameserver: []
+  nameserver-policy: {{}}
+  proxy-server-nameserver:
+  proxy-server-nameserver-policy: {{}}
+rules: ['MATCH,REJECT']
+''', encoding='utf-8')
+            runtime = temp / 'dns-routing-runtime.yaml'
+            render(fixture, runtime)
+            text = runtime.read_text(encoding='utf-8')
+            assert text.count('- system') == 2
+            text = text.replace('- system', f'- 127.0.0.1:{ordinary.server_address[1]}')
+            for url in ('https://zone.rlose.com:39933/api-query', 'https://radar.rlose.com/api-query'):
+                assert url + '#DIRECT' in text
+                text = text.replace(url, f'127.0.0.1:{dedicated.server_address[1]}')
+            runtime.write_text(text, encoding='utf-8')
+            with (temp / 'dns-routing.log').open('wb') as log:
+                process = launch(runtime, temp, log)
+                try:
+                    for name in ('mesl', 'other'):
+                        status, result = api(f'/proxies/{name}/delay?timeout=1500&url=http%3A%2F%2F127.0.0.1%2Fprobe')
+                        assert status == 200 and 'delay' in result, (name, status, result, dedicated.queries, ordinary.queries)
+                    assert dedicated.queries == {'probe.911-gt2-rs.com'}, dedicated.queries
+                    assert ordinary.queries == {'ordinary.invalid'}, ordinary.queries
+                finally:
+                    process.terminate()
+                    process.wait(timeout=8)
+        finally:
+            for service in (ordinary, dedicated, proxy):
+                service.shutdown()
+    print('PASS real mihomo routed MESL and unrelated proxy lookups to separate local DNS servers')
+
+
+def check_provider_groups(temp):
+    # A hidden, filtered child stays selectable inside a visible parent.
+    nodes = [dict(name=name, type='socks5', server='127.0.0.1', port=9)
+             for name in ('JP1', 'JP2', 'HK1')]
+    (temp / 'nodes.yaml').write_text(json.dumps({'proxies': nodes}), encoding='utf-8')
+    fixture = temp / 'provider-source.yaml'
+    fixture.write_text('''proxies: []
+proxy-providers:
+  local: {type: file, path: ./nodes.yaml}
+proxy-groups:
+  - {name: service, type: select, proxies: [region, DIRECT]}
+  - {name: region, type: select, use: [local], filter: '^JP', hidden: true}
+  - {name: other, type: select, include-all-providers: true, filter: '^HK'}
+rules: ['MATCH,REJECT']
+''', encoding='utf-8')
+    runtime = temp / 'provider-runtime.yaml'
+    render(fixture, runtime)
+    with (temp / 'provider.log').open('wb') as log:
+        process = launch(runtime, temp, log)
+        try:
+            groups = api('/proxies')[1]['proxies']
+            assert groups['region']['hidden'] and groups['region']['all'] == ['JP1', 'JP2']
+            assert groups['other']['all'] == ['HK1']
+            assert api('/proxies/region', 'PUT', {'name': 'JP2'})[0] == 204
+            groups = api('/proxies')[1]['proxies']
+            assert groups['service']['now'] == 'region' and groups['region']['now'] == 'JP2'
+        finally:
+            process.terminate()
+            process.wait(timeout=8)
+    print('PASS file provider filters, hidden group and nested selection')
+
+
 with tempfile.TemporaryDirectory(prefix='flowbar-smoke-') as temp:
     temp = Path(temp)
     os.chmod(temp, 0o700)
@@ -136,6 +243,42 @@ rules: ['MATCH,proxy']
     validate(compatible, temp)
     assert 'legacy-vless' in compatible.read_text(encoding='utf-8')
     print('PASS Mux.Cool profile: original reproduces the error, rendered VLESS node accepted by mihomo')
+    # Validate only. Do not attempt to connect to the example nodes or DNS upstreams.
+    mesl = temp / 'mesl.yaml'
+    mesl.write_text('''proxies:
+  - {name: node, type: socks5, server: example.911-gt2-rs.com, port: 443}
+  - {name: other, type: socks5, server: example.org, port: 443}
+rules: ['MATCH,node']
+''', encoding='utf-8')
+    for tun in [False, True]:
+        config = temp / 'mesl-runtime.yaml'
+        render(mesl, config, tun)
+        text = config.read_text(encoding='utf-8')
+        assert 'proxy-server-nameserver-policy:' in text and '+.911-gt2-rs.com' in text
+        assert '+.911-gt3-rs.com' not in text
+        validate(config, temp)
+    print('PASS MESL node DNS policy accepted by mihomo in both modes')
+    check_resolvers(temp)
+    check_provider_groups(temp)
+    # A different application accepting connections must never satisfy the
+    # supervisor's readiness test. Use a separate home for its session scan.
+    if SYSTEM == 'Windows' or os.geteuid() != 0:
+        env = dict(os.environ, HOME=str(temp), LOCALAPPDATA=str(temp))
+        home = temp / {'Darwin': 'Library/Application Support/FlowBar',
+                       'Windows': 'FlowBar', 'Linux': '.local/share/flowbar'}[SYSTEM]
+        session = home / 'Sessions' / str(uuid.uuid4())
+        session.mkdir(parents=True)
+        (home / 'Data').mkdir()
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', PROXY_PORT))
+            listener.listen()
+            render(mesl, session / 'config.yaml')
+            result = subprocess.run([str(GUI), '--user-supervise', str(os.getpid()), session.name],
+                                    env=env, capture_output=True, timeout=15)
+            assert result.returncode != 0
+            assert json.loads((session / 'status.json').read_text())['state'] == 'failed'
+            assert str(PROXY_PORT) in (session / 'core.log').read_text(encoding='utf-8')
+        print('PASS supervisor rejects a proxy port already in use')
     # The active imported profile; FlowBar 0.5 and earlier kept a single profile.yaml.
     try:
         name = json.loads((HOME / 'settings.json').read_text(encoding='utf-8'))['profileName']

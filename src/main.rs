@@ -77,10 +77,7 @@ fn entry() -> Result<()> {
             ))?)?;
             println!(
                 "已导入 {}：{} 个节点，{} 个策略组，{} 条规则。",
-                settings.profile_name,
-                summary.proxies,
-                summary.groups.len(),
-                summary.rules
+                settings.profile_name, summary.proxies, summary.groups, summary.rules
             );
         }
         Some("--render") if arguments.len() >= 3 => {
@@ -157,7 +154,15 @@ fn engine_smoke() -> Result<()> {
             .context("进程管理测试超时")?;
         match event {
             engine::Event::Progress(_, message) => println!("INFO {message}"),
-            engine::Event::Ready(_, groups) => {
+            engine::Event::Ready(_, groups, _) => {
+                let live = run.groups()?;
+                for (name, choice) in &run.settings.selections {
+                    if engine::selectable(&groups, name, choice)
+                        && !live.iter().any(|g| g.name == *name && g.current == *choice)
+                    {
+                        bail!("内核没有恢复已保存的节点选择");
+                    }
+                }
                 println!("PASS Rust engine started, {} strategy groups", groups.len());
                 connected = true;
                 run.cancel();
@@ -168,7 +173,7 @@ fn engine_smoke() -> Result<()> {
                 );
                 return Ok(());
             }
-            engine::Event::Failed(_, message) | engine::Event::Error(message) => bail!(message),
+            engine::Event::Failed(_, message) | engine::Event::Error(_, message) => bail!(message),
             engine::Event::Stopped(_) => bail!("内核启动前退出"),
             _ => {}
         }

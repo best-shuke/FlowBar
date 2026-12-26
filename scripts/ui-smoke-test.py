@@ -5,6 +5,7 @@ macOS uses the built app bundle in dist/FlowBar.app; Linux and Windows use dist/
 Linux needs a display and a D-Bus session, for example:
     xvfb-run -a dbus-run-session -- python3 scripts/ui-smoke-test.py
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,9 @@ import tempfile
 import time
 import uuid
 
+parser = argparse.ArgumentParser()
+parser.add_argument('--skip-login', action='store_true', help='do not register a login item')
+args = parser.parse_args()
 root = Path(__file__).resolve().parent.parent
 system = platform.system()
 with tempfile.TemporaryDirectory(prefix='flowbar-ui-') as temp:
@@ -50,6 +54,8 @@ with tempfile.TemporaryDirectory(prefix='flowbar-ui-') as temp:
         binary = home / 'FlowBar/flowbar'
         data = home / '.local/share/flowbar'
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / '.config'))
+    if args.skip_login:
+        env.pop('FLOWBAR_TEST_LOGIN', None)
     data.mkdir(parents=True, mode=0o700)
     (data / 'Data').mkdir(mode=0o700)
     sockets = [socket.socket() for _ in range(3)]
@@ -66,16 +72,17 @@ with tempfile.TemporaryDirectory(prefix='flowbar-ui-') as temp:
 proxy-groups:
   - name: 策略 / 测试
     type: select
-    proxies: [DIRECT, REJECT]
+    proxies: [REJECT, DIRECT]
 rules: ["MATCH,DIRECT"]
 ''', encoding='utf-8')
     (data / 'Profiles').mkdir(mode=0o700)
     (data / 'Profiles/备用.yaml').write_text('''proxies: []
 proxy-groups:
-  - name: 备用组
+  - name: 策略 / 测试
     type: select
-    proxies: [DIRECT]
-rules: ["MATCH,备用组"]
+    proxies: [REJECT, DIRECT]
+profile: {store-selected: true}
+rules: ["MATCH,策略 / 测试"]
 ''', encoding='utf-8')
     result = subprocess.run([str(binary), '--ui-smoke'], env=env, capture_output=True,
                             text=True, encoding='utf-8', errors='replace', timeout=60)
@@ -94,6 +101,7 @@ rules: ["MATCH,备用组"]
     if system == 'Linux':
         assert not (home / '.config/autostart').exists() or not any((home / '.config/autostart').iterdir())
     time.sleep(.2)
+    login = 'temporary test login item removed' if 'FLOWBAR_TEST_LOGIN' in env else 'login test skipped'
     print('PASS isolated preferences persisted; legacy profile migrated; node choices kept per profile; '
-          'temporary test login item removed; DNS, proxy and TUN unchanged')
+          f'{login}; DNS, proxy and TUN unchanged')
 sys.exit(0)

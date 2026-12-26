@@ -84,6 +84,9 @@ jobs:
       - name: Core smoke test
         run: python3 scripts/smoke-test.py
 
+      - name: Restart and failure recovery with a large synthetic profile
+        run: python3 scripts/stability-test.py --cycles 3
+
       # The packaged app, for trying a change on a real Mac before it is released. ditto keeps
       # the bundle's permissions and signatures, which the artifact upload alone would not.
       - name: Keep the macOS app
@@ -119,3 +122,21 @@ jobs:
       - name: Persistent macOS helper smoke test
         if: ${{ !cancelled() && matrix.system == 'macos' && steps.package.outcome == 'success' }}
         run: python3 scripts/helper-smoke-test.py
+
+      # Manual test builds are portable bundles, independent of tagged releases.
+      - name: Archive the Linux app with executable permissions
+        if: github.event_name == 'workflow_dispatch' && matrix.system == 'linux'
+        run: tar -C dist -czf FlowBar-linux-x86_64.tar.gz FlowBar
+
+      - name: Archive the portable Windows app
+        if: github.event_name == 'workflow_dispatch' && matrix.system == 'windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/FlowBar -DestinationPath FlowBar-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && matrix.system != 'macos'
+        with:
+          name: FlowBar-${{ matrix.system }}-x86_64
+          path: FlowBar-${{ matrix.system }}-x86_64.*
+          retention-days: 14
+          if-no-files-found: error

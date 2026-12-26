@@ -6,6 +6,7 @@ use crate::{config, process, update};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    io::{Read, Write},
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +35,7 @@ pub struct Subscription {
     /// The last automatic update's error and when it happened; cleared by a success.
     pub error: Option<String>,
     pub failed: u64,
+    pub review_required: bool,
 }
 impl Subscription {
     pub fn new(url: String) -> Self {
@@ -59,6 +61,7 @@ impl Subscription {
     pub fn checked(&mut self, download: &Download, now: u64) {
         self.updated = now;
         self.error = None;
+        self.review_required = false;
         self.failed = 0;
         if let Some(hours) = download.interval {
             self.interval = hours;
@@ -127,6 +130,7 @@ pub fn redacted(url: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Download {
     pub yaml: Option<String>,
+    pub summary: config::Summary,
     /// The profile name the server suggests, from its Content-Disposition file name.
     pub name: Option<String>,
     pub interval: Option<u32>,
@@ -153,6 +157,7 @@ pub enum Event {
     Imported(String, Result<Download, String>),
     /// An update of the named profile from its link; manual updates report their outcome.
     Updated {
+        id: uuid::Uuid,
         name: String,
         url: String,
         manual: bool,
@@ -177,27 +182,64 @@ fn request(url: &str, etag: Option<&str>, proxy: Option<u16>) -> Result<Download
         "--user-agent",
         concat!("FlowBar/", env!("CARGO_PKG_VERSION"), " clash.meta mihomo"),
     ]);
-    if let Some(etag) = etag.filter(|etag| valid_header(etag)) {
-        command.args(["--header", &format!("If-None-Match: {etag}")]);
-    }
     if let Some(port) = proxy {
         command.args(["--proxy", &format!("http://127.0.0.1:{port}")]);
     }
-    command.arg("--").arg(url);
-    let output = process::background(&mut command)
-        .stdin(Stdio::null())
-        .output()
+    // Keep URLs and ETags out of process listings. Read one quoted URL through
+    // stdin and disable curl's URL ranges, so brackets cannot trigger extra GETs.
+    let input = curl_input(url, etag)?;
+    let child = process::background(&mut command)
+        .args(["--globoff", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .context("无法运行 curl")?;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr);
-        let message = message.trim().trim_start_matches("curl: ");
-        if output.status.code() == Some(63) {
-            bail!("订阅内容超过 {} MB。", MAX_BYTES / 1024 / 1024);
+    let mut child = process::ManagedChild::new(child);
+    child
+        .0
+        .stdin
+        .take()
+        .context("无法传递订阅链接")?
+        .write_all(input.as_bytes())
+        .context("无法传递订阅链接")?;
+    // Older curl versions may not enforce --max-filesize without Content-Length.
+    // Include room for the redirect chain, and stop the subprocess on overflow.
+    const MAX_RESPONSE: usize = MAX_BYTES + 512 * 1024;
+    let mut response = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .context("无法读取订阅")?
+        .take(MAX_RESPONSE as u64 + 1)
+        .read_to_end(&mut response)?;
+    ensure!(response.len() <= MAX_RESPONSE, "订阅响应过大，已停止下载。");
+    let status = child.0.wait().context("订阅请求未完成")?;
+    if !status.success() {
+        // curl errors may contain a redirected URL or just a fragment of the secret.
+        match status.code() {
+            Some(6) => bail!("无法解析订阅服务器的域名。"),
+            Some(7) => bail!("无法连接订阅服务器。"),
+            Some(28) => bail!("订阅请求超时。"),
+            Some(35 | 60) => bail!("订阅服务器 TLS 连接或证书校验失败。"),
+            Some(47) => bail!("订阅链接重定向次数过多。"),
+            Some(63) => bail!("订阅内容超过 {} MB。", MAX_BYTES / 1024 / 1024),
+            _ => bail!("订阅请求失败（curl {status}）。"),
         }
-        bail!("网络请求失败：{message}");
     }
-    parse_response(&output.stdout)
+    parse_response(&response)
 }
+fn curl_input(url: &str, etag: Option<&str>) -> Result<String> {
+    let url = normalize(url)?;
+    let mut input = format!("url = {}\n", serde_json::to_string(&url)?);
+    if let Some(etag) = etag.filter(|etag| valid_header(etag)) {
+        let header = format!("If-None-Match: {etag}");
+        input.push_str(&format!("header = {}\n", serde_json::to_string(&header)?));
+    }
+    Ok(input)
+}
+
 fn valid_header(value: &str) -> bool {
     value.len() <= 256 && value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
 }
@@ -244,6 +286,7 @@ fn parse_response(output: &[u8]) -> Result<Download> {
         304 => {
             return Ok(Download {
                 yaml: None,
+                summary: config::Summary::default(),
                 name: None,
                 interval,
                 etag,
@@ -260,15 +303,60 @@ fn parse_response(output: &[u8]) -> Result<Download> {
         "订阅内容超过 {} MB。",
         MAX_BYTES / 1024 / 1024
     );
-    let yaml = String::from_utf8(rest.to_vec()).context("订阅内容不是 UTF-8 文本")?;
-    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(&yaml).to_owned();
-    if let Err(error) = config::summary(&yaml) {
-        bail!(
-            "订阅内容不是可用的 mihomo 配置：{error:#}。FlowBar 只支持返回完整 YAML 的订阅，不支持 Base64 节点列表。"
+    let yaml = std::str::from_utf8(rest).context("订阅内容不是 UTF-8 文本")?;
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml).to_owned();
+    // Never echo a server-supplied scalar (possibly a credential) from a YAML
+    // parser error. A truncated download must not replace a working profile.
+    let root = config::parse(&yaml).map_err(|_| {
+        anyhow::anyhow!(
+            "订阅内容不是可用的 mihomo 配置。FlowBar 只支持完整 YAML，不支持 Base64 节点列表。"
+        )
+    })?;
+    let nodes = root["proxies"].as_sequence();
+    let providers = root["proxy-providers"].as_mapping();
+    ensure!(
+        nodes.is_some_and(|v| !v.is_empty())
+            || providers.is_some_and(|v| !v.is_empty())
+            || root["rules"].as_sequence().is_some_and(|v| !v.is_empty()),
+        "订阅没有节点、代理提供者或规则，已保留原配置。"
+    );
+    let mut names = std::collections::HashSet::new();
+    for key in ["proxies", "proxy-groups"] {
+        for entry in root[key].as_sequence().into_iter().flatten() {
+            let name = config::name_of(&entry["name"])
+                .filter(|name| !name.trim().is_empty())
+                .context("订阅缺少有效的节点或策略组名称，已保留原配置。")?;
+            ensure!(
+                entry["type"]
+                    .as_str()
+                    .is_some_and(|kind| !kind.trim().is_empty()),
+                "订阅的 {key} 缺少类型，已保留原配置。"
+            );
+            ensure!(
+                names.insert(name),
+                "订阅中的节点或策略组重名，已保留原配置。"
+            );
+        }
+    }
+    for provider in providers.into_iter().flat_map(|m| m.values()) {
+        ensure!(
+            provider["type"]
+                .as_str()
+                .is_some_and(|kind| !kind.trim().is_empty()),
+            "订阅的节点提供者缺少类型，已保留原配置。"
         );
     }
+    ensure!(
+        root["rules"]
+            .as_sequence()
+            .into_iter()
+            .flatten()
+            .all(|r| r.as_str().is_some_and(|rule| rule.contains(','))),
+        "订阅中有不完整的规则，已保留原配置。"
+    );
     Ok(Download {
         yaml: Some(yaml),
+        summary: config::Summary::from_root(&root),
         name: header("content-disposition").and_then(disposition_name),
         interval,
         etag,
@@ -346,7 +434,7 @@ pub fn suggested_name(download: &Download, url: &str) -> String {
 mod tests {
     use super::*;
 
-    const PROFILE: &str = "proxies: []\nrules: []\n";
+    const PROFILE: &str = "proxies: []\nrules: ['MATCH,DIRECT']\n";
 
     #[test]
     fn normalizes_only_https_links() {
@@ -369,6 +457,52 @@ mod tests {
         ] {
             assert!(normalize(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn quotes_one_subscription_url_and_rejects_line_breaks() {
+        let input =
+            curl_input("https://example.org/a[1-2]?x=1&test=2", Some(r#"W/"tag""#)).unwrap();
+        assert_eq!(
+            input,
+            "url = \"https://example.org/a[1-2]?x=1&test=2\"\nheader = \"If-None-Match: W/\\\"tag\\\"\"\n"
+        );
+        assert!(curl_input("https://example.org/\nother", None).is_err());
+        assert_eq!(
+            curl_input("https://example.org", Some("x\nother"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn refuses_incomplete_subscriptions_without_echoing_credentials() {
+        for yaml in [
+            "proxies: broken",
+            "proxies: []",
+            "proxies: [null]",
+            "proxies: [{password: PRIVATE}]",
+            "proxies: [{name: PRIVATE, type: direct}, {name: PRIVATE, type: direct}]",
+            "proxies: [{name: 1, type: direct}]\nproxy-groups: [{name: '1', type: select}]",
+            "proxies: [{name: ' ', type: direct}]",
+            "proxies: []\nrules: [PRIVATE]",
+            "proxy-providers: {PRIVATE: null}",
+            "proxy-providers: []",
+            "proxies: []\nrules: [\nPRIVATE",
+        ] {
+            let reply = format!("HTTP/2 200 OK\r\n\r\n{yaml}");
+            assert!(
+                !parse_response(reply.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PRIVATE")
+            );
+        }
+        let providers =
+            b"HTTP/2 200 OK\r\n\r\nproxy-providers:\n  sub: {type: file, path: ./sub.yaml}";
+        assert!(parse_response(providers).is_ok());
     }
 
     #[test]
@@ -491,7 +625,7 @@ mod tests {
             download.interval,
             download.etag,
             summary.proxies,
-            summary.groups.len(),
+            summary.groups,
             summary.rules
         );
         let again = fetch(&url, download.etag.as_deref(), None).unwrap();

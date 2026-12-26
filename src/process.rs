@@ -283,7 +283,12 @@ impl Drop for ManagedChild {
 }
 
 #[cfg(target_os = "macos")]
-struct ParentWatch(std::os::fd::OwnedFd);
+struct ParentWatch {
+    queue: std::os::fd::OwnedFd,
+    // Keep the descriptor alive for EVFILT_VNODE. Polling remains a fallback
+    // on filesystems without directory notifications.
+    directory: Option<fs::File>,
+}
 #[cfg(target_os = "macos")]
 impl ParentWatch {
     fn new(parent: u32) -> Result<Self> {
@@ -291,7 +296,10 @@ impl ParentWatch {
         ensure!(parent > 1, "父进程无效");
         let fd = unsafe { libc::kqueue() };
         ensure!(fd >= 0, "无法监听主程序退出");
-        let watch = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        let watch = Self {
+            queue: unsafe { OwnedFd::from_raw_fd(fd) },
+            directory: None,
+        };
         let event = libc::kevent {
             ident: parent as usize,
             filter: libc::EVFILT_PROC,
@@ -302,7 +310,7 @@ impl ParentWatch {
         };
         let result = unsafe {
             libc::kevent(
-                watch.0.as_raw_fd(),
+                watch.queue.as_raw_fd(),
                 &event,
                 1,
                 std::ptr::null_mut(),
@@ -312,6 +320,43 @@ impl ParentWatch {
         };
         ensure!(result == 0, "主程序已经退出或无法监听");
         Ok(watch)
+    }
+    // The stop file is created by atomic rename. Watch its directory before
+    // checking existence so a request between the check and kevent isn't lost.
+    fn watch_stop(mut self, stop: &Path) -> Self {
+        use std::os::fd::AsRawFd;
+        let Some(parent) = stop.parent() else {
+            return self;
+        };
+        let Ok(dir) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+        else {
+            return self;
+        };
+        let event = libc::kevent {
+            ident: dir.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                &event,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            self.directory = Some(dir);
+        }
+        self
     }
     /// Waits up to a second; true once the parent has exited.
     fn parent_exited(&self) -> Result<bool> {
@@ -323,7 +368,7 @@ impl ParentWatch {
         };
         let count = unsafe {
             libc::kevent(
-                self.0.as_raw_fd(),
+                self.queue.as_raw_fd(),
                 std::ptr::null(),
                 0,
                 &mut event,
@@ -334,7 +379,9 @@ impl ParentWatch {
         if count < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             anyhow::bail!("进程监听失败");
         }
-        Ok(count > 0)
+        // A directory event simply wakes the caller to recheck the stop file.
+        let filter = event.filter;
+        Ok(count > 0 && filter == libc::EVFILT_PROC)
     }
 }
 
@@ -431,9 +478,11 @@ pub fn supervise(
     parent: u32,
     stop_file: &Path,
     log: Option<&fs::File>,
-    on_started: impl FnOnce(u32, &AtomicBool) -> Result<()>,
+    on_started: impl FnOnce(&mut Child, &AtomicBool) -> Result<()>,
 ) -> Result<ExitStatus> {
     let watch = ParentWatch::new(parent)?;
+    #[cfg(target_os = "macos")]
+    let watch = watch.watch_stop(stop_file);
     ensure!(!stop_file.exists(), "连接已取消");
     let signalled = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -465,9 +514,13 @@ pub fn supervise(
         .unwrap_or_default();
     let mut reason = "core exited";
     let result = (|| {
-        on_started(child.0.id(), &signalled)?;
+        on_started(&mut child.0, &signalled)?;
         loop {
             if let Some(status) = child.0.try_wait()? {
+                ensure!(
+                    stop_file.exists() || signalled.load(Ordering::SeqCst),
+                    "内核意外退出（{status}）"
+                );
                 return Ok(status);
             }
             let stopping = stop_file.exists();
@@ -636,6 +689,27 @@ mod tests {
         }
     }
     #[test]
+    fn unexpected_child_exit_is_not_reported_as_a_clean_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child_id = 0;
+        let error = supervise(
+            sleeper(),
+            std::process::id(),
+            &tmp.path().join("stop"),
+            None,
+            |child, _| {
+                child_id = child.id();
+                child.kill()?;
+                child.wait()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("意外退出"));
+        assert!(!alive(child_id));
+    }
+
+    #[test]
     fn parent_exit_stops_child() {
         let mut parent = ManagedChild::new(sleeper().spawn().unwrap());
         let tmp = tempfile::tempdir().unwrap();
@@ -646,8 +720,8 @@ mod tests {
             parent_id,
             &tmp.path().join("stop"),
             None,
-            |pid, _| {
-                child_id = pid;
+            |child, _| {
+                child_id = child.id();
                 parent.0.kill()?;
                 Ok(())
             },
@@ -662,8 +736,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let stop = tmp.path().join("stop");
             let mut child_id = 0;
-            let result = supervise(sleeper(), std::process::id(), &stop, None, |pid, _| {
-                child_id = pid;
+            let result = supervise(sleeper(), std::process::id(), &stop, None, |child, _| {
+                child_id = child.id();
                 if fail {
                     bail!("startup failed")
                 }

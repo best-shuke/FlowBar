@@ -325,7 +325,7 @@ pub fn root_main(parent: u32, uid: u32, id: &str) -> Result<()> {
         )
     })();
     if let Err(ref error) = result {
-        let _ = writeln!(log, "{error:#}");
+        let _ = writeln!(log, "FlowBar: {error:#}");
         let _ = status(&session, "failed", None, parent);
     }
     result
@@ -421,7 +421,8 @@ fn stage_main(parent: u32, stage: &Path, data: &Path, elevated: bool) -> Result<
         )
     })();
     if let Err(ref error) = result {
-        let _ = writeln!(log, "{error:#}");
+        let _ = fs::remove_file(&config);
+        let _ = writeln!(log, "FlowBar: {error:#}");
         let _ = status(stage, "failed", None, parent);
     }
     result
@@ -471,6 +472,22 @@ fn stop_leftovers(
     }
 }
 
+/// A TCP connection to an unrelated listener must never count as a ready proxy.
+/// Check after stopping our previous core. A test bind on TCP would also reject
+/// a recently closed socket in TIME_WAIT on some systems.
+fn check_port(label: &str, port: u16, udp: bool) -> Result<()> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    ensure!(
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_err(),
+        "{label}端口 {port}（TCP）已被占用，请在设置里更换端口。"
+    );
+    if udp {
+        std::net::UdpSocket::bind(address)
+            .with_context(|| format!("{label}端口 {port}（UDP）不可用，请在设置里更换端口。"))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_core(
     core: &Path,
@@ -503,6 +520,13 @@ fn run_core(
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port > 0)
         .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    check_port("控制", port, false)?;
+    if let Some(address) = mixed {
+        check_port("代理", address.port(), true)?;
+    }
+    if parsed["dns"]["enable"].as_bool() == Some(true) {
+        check_port("DNS", config::dns_port(&parsed)?, true)?;
+    }
     let listening = || {
         mixed.is_none_or(|address| {
             std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
@@ -533,9 +557,13 @@ fn run_core(
         parent,
         &stage.join("stop"),
         Some(log),
-        |pid, cancelled| {
-            let mut ready = false;
-            for _ in 0..100 {
+        |child, cancelled| {
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    anyhow::bail!("内核在启动时退出（{status}）");
+                }
                 ensure!(
                     !cancelled.load(Ordering::SeqCst)
                         && !stage.join("stop").exists()
@@ -543,12 +571,14 @@ fn run_core(
                     "连接已取消"
                 );
                 if api.request("GET", "/version", None).is_ok() && listening() {
-                    ready = true;
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                ensure!(
+                    Instant::now() < deadline,
+                    "内核启动超时，请检查端口或配置。"
+                );
+                thread::sleep(Duration::from_millis(50));
             }
-            ensure!(ready, "内核启动超时，请检查端口或配置。");
             // The core has loaded the config; drop the copy holding credentials and the secret.
             let _ = fs::remove_file(config_file);
             // macOS sends DNS to the core's listener; elsewhere the TUN's DNS hijack covers it.
@@ -556,7 +586,7 @@ fn run_core(
             if tun {
                 dns = Some(SessionDns::new(
                     session.file_name().unwrap().to_str().unwrap(),
-                    config::dns_port(yaml)?,
+                    config::dns_port(&parsed)?,
                 )?);
             }
             status(session, "running", Some(pid), parent)
@@ -776,6 +806,22 @@ mod tests {
             let _ = child.0.wait();
         });
         pid
+    }
+
+    #[test]
+    fn rejects_ports_owned_by_another_listener() {
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let message = check_port("代理", port, true).unwrap_err().to_string();
+        assert!(message.contains("TCP") && message.contains(&port.to_string()));
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        assert!(
+            check_port("DNS", port, true)
+                .unwrap_err()
+                .to_string()
+                .contains("UDP")
+        );
     }
 
     #[test]
