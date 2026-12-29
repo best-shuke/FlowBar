@@ -12,12 +12,13 @@ from pathlib import Path
 import platform
 import plistlib
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+
+from loopback_ports import loopback_ports
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--skip-login', action='store_true', help='do not register a login item')
@@ -58,12 +59,7 @@ with tempfile.TemporaryDirectory(prefix='flowbar-ui-') as temp:
         env.pop('FLOWBAR_TEST_LOGIN', None)
     data.mkdir(parents=True, mode=0o700)
     (data / 'Data').mkdir(mode=0o700)
-    sockets = [socket.socket() for _ in range(3)]
-    for sock in sockets:
-        sock.bind(('127.0.0.1', 0))
-    ports = [sock.getsockname()[1] for sock in sockets]
-    for sock in sockets:
-        sock.close()
+    ports = loopback_ports()
     settings = {'profileName': '本地界面测试', 'tun': False, 'autoConnect': False,
                 'routing': {'本地界面测试': {'mode': 'enhanced'}},
                 'proxyPort': ports[0], 'controllerPort': ports[1], 'dnsPort': ports[2]}

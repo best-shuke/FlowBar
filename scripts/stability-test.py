@@ -17,6 +17,8 @@ import time
 import urllib.parse
 import uuid
 
+from loopback_ports import loopback_ports
+
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM = platform.system()
 GUI, DATA = {
@@ -36,15 +38,6 @@ def profile():
                            proxies=['选择 / 区域', *names, 'REJECT']))
     rules = [f'DOMAIN,app{i}.invalid,应用 {i % 42}' for i in range(3490)]
     return {'proxies': proxies, 'proxy-groups': groups, 'rules': [*rules, 'MATCH,REJECT']}
-
-
-def ports():
-    # A mixed listener needs both TCP and UDP, not just a free TCP socket.
-    with socket.socket() as proxy, socket.socket() as controller, socket.socket(type=socket.SOCK_DGRAM) as udp:
-        proxy.bind(('127.0.0.1', 0))
-        udp.bind(proxy.getsockname())
-        controller.bind(('127.0.0.1', 0))
-        return proxy.getsockname()[1], controller.getsockname()[1]
 
 
 def api(port, path, choice=None):
@@ -162,7 +155,7 @@ def main():
         }), encoding='utf-8')
         target = data / 'runtime.yaml'
         subprocess.run([args.binary, '--render', source, target, '--enhanced'], check=True, env=env)
-        proxy, controller = ports()
+        proxy, controller = loopback_ports(2)
         runtime = target.read_text(encoding='utf-8').replace('mixed-port: 17890', f'mixed-port: {proxy}')
         runtime = runtime.replace('127.0.0.1:19090', f'127.0.0.1:{controller}')
         assert f'mixed-port: {proxy}' in runtime and f'127.0.0.1:{controller}' in runtime

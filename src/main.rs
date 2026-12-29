@@ -131,22 +131,34 @@ fn entry() -> Result<()> {
     Ok(())
 }
 
+// rill binds both protocols for the mixed and DNS listeners. A free TCP
+// port alone can still be reserved for UDP on Windows.
+fn smoke_ports<const N: usize>() -> Result<[u16; N]> {
+    let mut ports = [0; N];
+    let mut sockets = Vec::with_capacity(N);
+    for port in &mut ports {
+        let (tcp, udp) = (0..100)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+                let udp = std::net::UdpSocket::bind(tcp.local_addr().ok()?).ok()?;
+                Some((tcp, udp))
+            })
+            .context("找不到同时可用的 TCP 和 UDP 测试端口")?;
+        *port = tcp.local_addr()?.port();
+        sockets.push((tcp, udp));
+    }
+    Ok(ports)
+}
+
 fn engine_smoke() -> Result<()> {
-    let listeners = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let ports = listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect::<Vec<_>>();
+    let [proxy_port, controller_port, dns_port] = smoke_ports()?;
     let settings = config::Settings {
         tun: false,
-        proxy_port: ports[0],
-        controller_port: ports[1],
-        dns_port: ports[2],
+        proxy_port,
+        controller_port,
+        dns_port,
         ..config::Settings::load()
     };
-    drop(listeners);
     let (sender, receiver) = std::sync::mpsc::channel();
     let run = engine::start(
         settings,

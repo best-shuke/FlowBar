@@ -402,18 +402,11 @@ pub fn smoke() -> Result<()> {
             }
         }
         let _cleanup = Cleanup(stage.clone());
-        let listeners = (0..2)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let ports = listeners
-            .iter()
-            .map(|l| l.local_addr().unwrap().port())
-            .collect::<Vec<_>>();
+        let ports = crate::smoke_ports::<2>()?;
         let secret = uuid::Uuid::new_v4().to_string();
         if valid {
             config::private_write(&stage.join("config.yaml"), format!("mixed-port: {}\nexternal-controller: 127.0.0.1:{}\nsecret: {secret}\nlog-level: debug\ntun: {{enable: false}}\ndns: {{enable: false}}\nproxies: []\nproxy-groups: []\nrules: [\"MATCH,DIRECT\"]\n", ports[0], ports[1]).as_bytes())?;
         }
-        drop(listeners);
         let result = request(uid, Request::Start(id.clone()), &identity);
         let session = supervisor::root_session(uid, &id);
         if !valid {

@@ -16,6 +16,8 @@ import time
 import urllib.parse
 import uuid
 
+from loopback_ports import loopback_ports
+
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM = platform.system()
 if SYSTEM == 'Darwin':
@@ -28,12 +30,7 @@ else:
     GUI = ROOT / 'dist/FlowBar/flowbar'
     CORE = ROOT / 'dist/FlowBar/rill'
 TOKEN = 'flowbar-local-smoke-test-token'
-sockets = [socket.socket() for _ in range(3)]
-for sock in sockets:
-    sock.bind(('127.0.0.1', 0))
-PROXY_PORT, CONTROLLER_PORT, DNS_PORT = [sock.getsockname()[1] for sock in sockets]
-for sock in sockets:
-    sock.close()
+PROXY_PORT, CONTROLLER_PORT, DNS_PORT = loopback_ports()
 
 def api(path, method='GET', body=None, authorized=True):
     conn = http.client.HTTPConnection('127.0.0.1', CONTROLLER_PORT, timeout=2)

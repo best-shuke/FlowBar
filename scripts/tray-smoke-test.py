@@ -10,10 +10,11 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
+
+from loopback_ports import loopback_ports
 
 import gi
 
@@ -104,12 +105,7 @@ with tempfile.TemporaryDirectory(prefix='flowbar-tray-') as temp:
     shutil.copytree(ROOT / 'dist/FlowBar', home / 'FlowBar')
     data = home / '.local/share/flowbar'
     (data / 'Data').mkdir(parents=True, mode=0o700)
-    sockets = [socket.socket() for _ in range(3)]
-    for sock in sockets:
-        sock.bind(('127.0.0.1', 0))
-    ports = [sock.getsockname()[1] for sock in sockets]
-    for sock in sockets:
-        sock.close()
+    ports = loopback_ports()
     (data / 'settings.json').write_text(json.dumps({
         'profileName': '托盘测试', 'tun': False, 'autoConnect': False, 'autoUpdate': False,
         'proxyPort': ports[0], 'controllerPort': ports[1], 'dnsPort': ports[2]}))

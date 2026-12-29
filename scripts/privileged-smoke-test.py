@@ -12,10 +12,11 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
-import socket
 import subprocess
 import time
 import uuid
+
+from loopback_ports import loopback_ports
 
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = platform.system() == 'Darwin'
@@ -65,10 +66,7 @@ for should_fail in [True, False]:
     session = ROOT_BASE / str(os.getuid()) / 'Sessions' / session_id
     try:
         if not should_fail:
-            sockets = [socket.socket() for _ in range(2)]
-            for sock in sockets:
-                sock.bind(('127.0.0.1', 0))
-            proxy_port, controller_port = [sock.getsockname()[1] for sock in sockets]
+            proxy_port, controller_port = loopback_ports(2)
             token = uuid.uuid4().hex
             fixture = f'''mixed-port: {proxy_port}
 bind-address: 127.0.0.1
@@ -87,8 +85,6 @@ rules: ["MATCH,DIRECT"]
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w') as file:
                 file.write(fixture)
-            for sock in sockets:
-                sock.close()
         result = authorize(session_id)
         if should_fail:
             assert result.returncode != 0
