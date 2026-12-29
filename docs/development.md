@@ -2,27 +2,38 @@
 
 ## 从源码构建
 
-需要 Rust 1.85 以上、Python 3，以及一个和本机系统、架构对应的 [mihomo](https://github.com/MetaCubeX/mihomo) 可执行文件，构建时会把它打进安装包。仓库里不包含 mihomo 二进制和 Geo 数据。可以用 `./scripts/fetch-mihomo.sh <版本> <平台，如 darwin-arm64> <sha256> <输出文件>` 下载并校验 mihomo 的 Release。
+FlowBar 需要 Rust 1.85 以上和 Python 3。内核是独立进程，须与目标系统和架构匹配。可直接指定现有的 [rill](https://github.com/best-shuke/rill) 可执行文件，也可以构建与 CI 相同的版本。二进制和 Geo 数据不提交到仓库。
+
+### 构建内核
+
+从 FlowBar 根目录运行下列命令。使用 rustup 时，rill 的 `rust-toolchain.toml` 会指定编译器。还需 CMake 和 C++ 编译器，Windows 需 NASM。
+
+```sh
+git clone https://github.com/best-shuke/rill.git .rill
+git -C .rill checkout --detach "$(cat scripts/rill-revision)"
+./scripts/build-core.sh .rill
+```
+
+已有同级源码时可直接运行 `./scripts/build-core.sh ../rill`，使用该目录当前代码。脚本默认将编译缓存写入 FlowBar 的 `target/rill`，将内核、依赖许可和源码提交号写入 `.agent-artifacts/core`。它启用默认桌面功能和 XPro，并在本机架构下用回环网络验证嵌套 DNS 选择和 XPro 加载。
+
+自行提供的内核须支持 `--no-external-plugins`、`-t --compat-report` 和 `GET /configs` 的 `tun.enable` 运行状态。需要 XPro 时请启用 `--features xpro`。
+
+### 打包 FlowBar
 
 **macOS**（另需 Xcode Command Line Tools）：
 
 ```sh
-git clone https://github.com/best-shuke/FlowBar.git
-cd FlowBar
-./scripts/build.sh /path/to/mihomo
-cp -R dist/FlowBar.app ~/Applications/
+./scripts/build.sh .agent-artifacts/core/rill
 ```
 
-不传路径时，脚本会依次查找已安装的 FlowBar 自带的内核、Clash Verge 的内核和 PATH 里的 mihomo。
+macOS 和 Linux 不传路径时依次查找 `.agent-artifacts/core/rill`、`../rill/target/release/rill` 和 PATH 中的 `rill`。打包只在 `dist/` 生成应用。
 
 想像 Release 一样内置地理数据库，先运行 `./scripts/fetch-geo.sh /path/to/geo`，再把这个目录作为第二个参数传给构建脚本，Windows 上用 `-Geo` 参数。不传的话，安装包里没有数据库，第一次连接时由 FlowBar 下载。
 
 **Windows**（另需带 Windows SDK 的 Visual Studio 生成工具），在 PowerShell 里：
 
 ```powershell
-git clone https://github.com/best-shuke/FlowBar.git
-cd FlowBar
-.\scripts\build-windows.ps1 -Core C:\path\to\mihomo.exe
+.\scripts\build-windows.ps1 -Core .agent-artifacts\core\rill.exe
 ```
 
 生成的程序在 `dist\FlowBar`。构建 ARM64 版加上 `-Target aarch64-pc-windows-msvc`。
@@ -38,15 +49,12 @@ makensis -DVERSION=0.2.1 -DARCH=x86_64 scripts\installer.nsi
 **Linux**（另需 GTK 4 开发包，Debian/Ubuntu 是 `libgtk-4-dev`，Fedora 是 `gtk4-devel`）：
 
 ```sh
-git clone https://github.com/best-shuke/FlowBar.git
-cd FlowBar
-./scripts/build-linux.sh /path/to/mihomo
-cp -R dist/FlowBar ~/.local/opt/
+./scripts/build-linux.sh .agent-artifacts/core/rill
 ```
 
 ## 测试
 
-CI 会在 macOS、Windows 和 Linux 上跑格式检查、Clippy、单元测试、打包和界面冒烟测试。本地可以这样跑：
+CI 在三个平台上检查格式、运行 Clippy、单元测试、打包和界面测试。以下常规验证使用模拟配置和独立目录。
 
 ```sh
 cargo fmt --check
@@ -68,6 +76,11 @@ python3 scripts/ui-smoke-test.py --skip-login
 # Linux 托盘菜单和延迟测试
 xvfb-run -a dbus-run-session -- python3 scripts/tray-smoke-test.py
 
+```
+
+以下测试可能写入本机数据目录、部署服务或更改安装状态，只在专用环境执行。
+
+```sh
 # macOS 和 Linux 的提权启动、错误传递和停止清理
 # Linux 可以设置 FLOWBAR_AUTHORIZE=sudo 来代替 pkexec
 python3 scripts/privileged-smoke-test.py
@@ -94,15 +107,15 @@ CI 会把打包好的 macOS 应用存成 `FlowBar-macos-arm64` 附件，保留 1
 2. 提交并推送，等 CI 通过。
 3. 打标签并推送：`git tag v0.3.0 && git push origin v0.3.0`。
 
-推送标签后，`.github/workflows/release.yml` 会核对版本号，下载并校验固定版本的 mihomo 和当天的地理数据库，跑一遍测试，然后构建 5 个压缩包（macOS arm64、Windows x86_64 / ARM64、Linux x86_64 / ARM64）和 2 个 Windows 安装程序，核对归档和文件清单后，连同 `scripts/install.sh`、`scripts/install.ps1` 和 `SHA256SUMS` 一起发布 Release。安装脚本总是取最新的 Release，文档里也用 `releases/latest/download/` 链接它们。仓库必须是公开的，应用和安装脚本才能读到 Release。
+推送标签后，`.github/workflows/release.yml` 会核对版本号，按固定提交构建 rill、下载并校验地理数据库，跑一遍测试，然后构建 5 个压缩包（macOS arm64、Windows x86_64 / ARM64、Linux x86_64 / ARM64）和 2 个 Windows 安装程序，核对归档和文件清单后，连同 `scripts/install.sh`、`scripts/install.ps1` 和 `SHA256SUMS` 一起发布 Release。安装脚本总是取最新的 Release，文档里也用 `releases/latest/download/` 链接它们。仓库必须是公开的，应用和安装脚本才能读到 Release。
 
 应用内更新下载的是压缩包，靠 `FlowBar-<版本>-<系统>-<架构>.zip` / `.tar.gz` 这个文件名找到它，不能改名。
 
-升级内置的 mihomo 时，要同时修改 `release.yml` 和 `ci.yml` 里的 `MIHOMO_VERSION` 和各平台的 `sha256`（GitHub Release 页面的每个附件都列出了 SHA-256）。
+升级 rill 时更新 `scripts/rill-revision` 的完整提交号，同步 `Resources/LICENSE-RILL` 和 `Resources/NOTICE-RILL`，并检查配置兼容性报告与各平台冒烟测试。发布包中的 `CORE-REVISION.txt` 记录源码提交，`rill --version` 也包含短提交号。
 
 在 GitHub Actions 手动运行 Release 工作流，会构建所有平台并创建带附件的草稿 Release；推送版本标签则正式发布。发布前应确认 CI 和各平台的界面测试均通过。
 
-安装包里还有一个名为 `rill`（Windows 上是 `rill.exe`）的占位文本文件，内容见 `Resources/legacy-core-placeholder.txt`：FlowBar 0.5.0 到 0.8.2 内置的是 rill 内核，它们的应用内更新会检查新安装包里有没有 rill，这些版本的安装程序留下的卸载程序也靠它认出安装目录。等不再需要从这些版本升级时可以去掉。
+兼容旧版本升级时，包内保留名为 `mihomo`（Windows 为 `mihomo.exe`）的纯文本标记。旧版更新器和卸载器依靠这个文件识别应用目录。实际运行的是 `rill` 或 `rill.exe`。
 
 ## 代码结构
 
@@ -117,7 +130,7 @@ CI 会把打包好的 macOS 应用存成 `FlowBar-macos-arm64` 附件，保留 1
 | `src/geo.rs` | 检查、复制和下载地理数据库 |
 | `src/supervisor.rs` | 监督内核运行，管理临时 DNS |
 | `src/process.rs` | 子进程生命周期 |
-| `src/api.rs` | 调用 mihomo 控制接口 |
+| `src/api.rs` | 调用 rill 控制接口 |
 | `src/update.rs` | 检查和安装更新 |
 | `src/subscription.rs` | 下载和检查订阅链接，安排自动更新 |
 | `src/ui/mod.rs` | 三个平台共用的界面状态、菜单和操作 |

@@ -77,6 +77,7 @@ def cycle(binary, env, data, runtime, proxy, controller, iteration, *, interrupt
             time.sleep(.02)
         assert json.loads(status.read_text())['state'] == 'running'
         assert not config.exists(), 'runtime credentials left on disk'
+        assert not (data / 'Data/logbook').exists(), 'unexpected persistent database'
         groups = api(controller, '/proxies')['proxies']
         assert len(groups['选择 / 区域']['all']) == 172
         assert groups['选择 / 区域']['now'] == '节点 000', 'shared core cache leaked a previous choice'
@@ -99,13 +100,14 @@ def cycle(binary, env, data, runtime, proxy, controller, iteration, *, interrupt
             parent, command = identity.strip().split(maxsplit=1)
             if int(parent) != process.pid or str(config) not in command or process.poll() is not None:
                 raise RuntimeError('could not verify ownership of test core')
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGKILL)
             assert process.wait(timeout=10) != 0
             assert json.loads(status.read_text())['state'] == 'failed'
         else:
             stop.touch()
             assert process.wait(timeout=10) == 0
             assert json.loads(status.read_text())['state'] == 'stopped'
+        assert not list((session / 'controllers').glob('*.json')), 'controller secret left behind'
         elapsed = time.monotonic() - start
         for port in (controller, proxy):
             with socket.socket() as sock:

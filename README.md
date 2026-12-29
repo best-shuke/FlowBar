@@ -1,6 +1,6 @@
 # FlowBar
 
-一个常驻菜单栏 / 托盘的 [mihomo](https://github.com/MetaCubeX/mihomo) 客户端，用 Rust 和系统原生界面写成，支持 macOS、Windows 和 Linux。
+一个常驻菜单栏 / 托盘的 [rill](https://github.com/best-shuke/rill) 客户端，用 Rust 和系统原生界面写成，支持 macOS、Windows 和 Linux。
 
 [下载](https://github.com/best-shuke/FlowBar/releases/latest) · [使用说明](docs/guide.md) · [开发](docs/development.md)
 
@@ -8,18 +8,20 @@
 
 ## 功能
 
-- 直接导入 mihomo 配置，兼容性修复只应用在运行副本上
+- 直接导入 rill 或兼容的 mihomo YAML 配置，兼容性修复只应用在运行副本上
 - 也可以粘贴订阅链接，按服务器建议的间隔自动更新，连接中更新不会断线
 - 多份配置分别记住节点选择，嵌套策略组显示实际出口
 - 可选[增强分流](docs/guide.md#分流方案)，给 ChatGPT、Claude、GitHub、YouTube 等服务分别选节点，支持自定义规则和本地查询
 - TUN 模式接管全部流量，也可以只开本地 HTTP/SOCKS 代理
 - 在菜单里切换规则 / 全局 / 直连模式和节点，点一下就能测节点延迟
 - 开机自启，打开后自动连接
-- IPv6 默认关闭，TUN 下也不会绕过代理，需要时在菜单里打开
+- IPv6 默认关闭，可在菜单里打开。各平台的 TUN 行为见 [IPv6 说明](docs/guide.md#ipv6)
 - 应用内一键更新
 
 
 ## 下载
+
+从 0.13.0 起，FlowBar 内置 rill，保留 VLESS / VMess 的 Mux.Cool 设置，并在标准构建中启用 XPro。升级前请查看[兼容性说明](docs/releases/0.13.0.md)。
 
 **macOS / Linux**：在终端运行下面这行，会自动下载最新版、装好并打开。用这种方式装，macOS 不会拦截没有签名的应用。
 
@@ -37,7 +39,7 @@ irm https://github.com/best-shuke/FlowBar/releases/latest/download/install.ps1 |
 
 ### 压缩包
 
-不想用脚本或安装程序的话，也可以下载压缩包，解压就能用，mihomo 内核已经打包在里面。
+不想用脚本或安装程序的话，也可以下载压缩包，解压就能用。安装包内置代理内核，具体版本见对应的发布说明。
 
 | 系统 | 安装包 |
 | --- | --- |
@@ -61,16 +63,23 @@ irm https://github.com/best-shuke/FlowBar/releases/latest/download/install.ps1 |
 
 ## 从源码构建
 
-需要 Rust 1.85 以上、Python 3，再准备一个 mihomo 可执行文件：
+FlowBar 需要 Rust 1.85 以上和 Python 3。已有 rill 时可以直接传入可执行文件路径。
 
 ```sh
-./scripts/build.sh /path/to/mihomo                       # macOS
-./scripts/build-linux.sh /path/to/mihomo                 # Linux
-.\scripts\build-windows.ps1 -Core C:\path\to\mihomo.exe  # Windows
+./scripts/build.sh /path/to/rill                       # macOS
+./scripts/build-linux.sh /path/to/rill                 # Linux
+.\scripts\build-windows.ps1 -Core C:\path\to\rill.exe  # Windows
+```
+
+如果 rill 源码就在同级目录，macOS 上可用下面两条命令构建带 XPro 的内核和应用。产物在 `dist/FlowBar.app`，构建脚本不会安装或启动应用。
+
+```sh
+./scripts/build-core.sh ../rill
+./scripts/build.sh
 ```
 
 各平台的依赖、测试和发布流程见[开发文档](docs/development.md)。
 
 ## 许可
 
-[MIT](LICENSE)。打包的 mihomo 内核和内置的地理数据库使用 GPL-3.0，详见[第三方说明](Resources/THIRD_PARTY.md)。
+[MIT](LICENSE)。rill 内核使用 MIT 许可证，内置的地理数据库使用 GPL-3.0，详见[第三方说明](Resources/THIRD_PARTY.md)。

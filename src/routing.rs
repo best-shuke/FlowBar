@@ -436,7 +436,7 @@ fn enhance(
     domestic.insert(0, "DIRECT".into());
     groups.push(selector(DOMESTIC, &domestic, providers));
     rules.push(format!("DOMAIN-SUFFIX,cn,{DOMESTIC}").into());
-    // PASS lets mihomo continue through the original rules until blocking is opted into.
+    // PASS lets rill continue through the original rules until blocking is opted into.
     groups.push(selector(
         ADS,
         &["PASS".into(), "REJECT".into(), "DIRECT".into()],

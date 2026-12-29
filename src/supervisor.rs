@@ -23,15 +23,15 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(windows)]
-pub const CORE: &str = "mihomo.exe";
+pub const CORE: &str = "rill.exe";
 #[cfg(not(windows))]
-pub const CORE: &str = "mihomo";
-/// The core FlowBar 0.5 to 0.8 ran. A session one of them started can outlive the update,
+pub const CORE: &str = "rill";
+/// The core FlowBar 0.9 to 0.12 ran. A session one of them started can outlive the update,
 /// so its core still counts as one.
 #[cfg(windows)]
-pub(crate) const LEGACY_CORE: &str = "rill.exe";
+pub(crate) const LEGACY_CORE: &str = "mihomo.exe";
 #[cfg(not(windows))]
-pub(crate) const LEGACY_CORE: &str = "rill";
+pub(crate) const LEGACY_CORE: &str = "mihomo";
 /// Root-owned TUN sessions and their data cache, one directory per user ID.
 #[cfg(target_os = "macos")]
 const ROOT_BASE: &str = "/Library/Application Support/FlowBar";
@@ -114,7 +114,7 @@ fn is_core(pid: u32) -> bool {
     }
 }
 /// Whether a process runs the core copy in a root session directory, which only root writes.
-/// A PID that a reboot gave to another program, even another mihomo, never matches.
+/// A PID that a reboot gave to another program, even another rill, never matches.
 #[cfg(unix)]
 fn runs_session_core(pid: u32, session: &Path) -> bool {
     let Ok(running) = executable(pid).and_then(fs::metadata) else {
@@ -305,9 +305,6 @@ pub fn root_main(parent: u32, uid: u32, id: &str) -> Result<()> {
         let mut source = open_regular(&stage.join("config.yaml"), Some(uid))?;
         let mut bytes = String::new();
         io::Read::read_to_string(&mut source, &mut bytes)?;
-        let tun = config::parse(&bytes)?["tun"]["enable"]
-            .as_bool()
-            .unwrap_or(false);
         config::private_write(&root_config, bytes.as_bytes())?;
         copy_regular(&self::core()?, &core, None)?;
         fs::set_permissions(&core, fs::Permissions::from_mode(0o700))?;
@@ -320,8 +317,8 @@ pub fn root_main(parent: u32, uid: u32, id: &str) -> Result<()> {
             &session,
             parent,
             &log,
-            tun,
-            &bytes,
+            true,
+            bytes,
         )
     })();
     if let Err(ref error) = result {
@@ -404,10 +401,6 @@ fn stage_main(parent: u32, stage: &Path, data: &Path, elevated: bool) -> Result<
     let config = stage.join("config.yaml");
     let result = (|| {
         let yaml = fs::read_to_string(&config)?;
-        let tun = elevated
-            && config::parse(&yaml)?["tun"]["enable"]
-                .as_bool()
-                .unwrap_or(false);
         run_core(
             &core()?,
             &config,
@@ -416,8 +409,8 @@ fn stage_main(parent: u32, stage: &Path, data: &Path, elevated: bool) -> Result<
             stage,
             parent,
             &log,
-            tun,
-            &yaml,
+            elevated,
+            yaml,
         )
     })();
     if let Err(ref error) = result {
@@ -488,6 +481,10 @@ fn check_port(label: &str, port: u16, udp: bool) -> Result<()> {
     Ok(())
 }
 
+fn controller_ready(state: &serde_json::Value, tun: bool) -> bool {
+    state["tun"]["enable"].as_bool() == Some(tun)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_core(
     core: &Path,
@@ -497,10 +494,13 @@ fn run_core(
     session: &Path,
     parent: u32,
     log: &fs::File,
-    tun: bool,
-    yaml: &str,
+    elevated: bool,
+    yaml: String,
 ) -> Result<()> {
-    let parsed = config::parse(yaml)?;
+    let parsed = config::parse(&yaml)?;
+    drop(yaml);
+    let tun = parsed["tun"]["enable"].as_bool() == Some(true);
+    ensure!(!tun || elevated, "TUN 需要管理员权限。");
     let port: u16 = parsed["external-controller"]
         .as_str()
         .context("控制端口缺失")?
@@ -513,8 +513,7 @@ fn run_core(
         .context("控制密钥缺失")?
         .to_owned();
     let api = Api { port, secret };
-    // mihomo serves its controller before it binds the proxy port, so a core that answers
-    // the controller may still refuse the first connections through it.
+    // Wait for both listeners before reporting success.
     let mixed = parsed["mixed-port"]
         .as_u64()
         .and_then(|port| u16::try_from(port).ok())
@@ -524,8 +523,11 @@ fn run_core(
     if let Some(address) = mixed {
         check_port("代理", address.port(), true)?;
     }
-    if parsed["dns"]["enable"].as_bool() == Some(true) {
-        check_port("DNS", config::dns_port(&parsed)?, true)?;
+    let dns_port = (parsed["dns"]["enable"].as_bool() == Some(true))
+        .then(|| config::dns_port(&parsed))
+        .transpose()?;
+    if let Some(port) = dns_port {
+        check_port("DNS", port, true)?;
     }
     let listening = || {
         mixed.is_none_or(|address| {
@@ -537,9 +539,26 @@ fn run_core(
     let home = if tun { Path::new(ROOT_HOME) } else { cache };
     #[cfg(windows)]
     let home = cache;
+    // rill reads this file on startup even with profile.store-selected=false.
+    // Replace stale choices before any traffic flows, also in the root cache.
+    let choices: std::collections::BTreeMap<String, String> = parsed
+        .get(config::SELECTIONS)
+        .cloned()
+        .map(serde_yaml_ng::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    config::private_write(
+        &cache.join("selector-cache.json"),
+        &serde_json::to_vec(&choices)?,
+    )?;
+    // Do not keep the entire profile (including credentials) in the long-lived supervisor.
+    drop(parsed);
+    drop(choices);
+    let controllers = session.join("controllers");
     let mut command = Command::new(core);
     process::clean_env(&mut command)
         .args([
+            "--no-external-plugins",
             "-d",
             cache.to_str().context("数据目录编码无效")?,
             "-f",
@@ -547,19 +566,21 @@ fn run_core(
         ])
         .current_dir(cache)
         .env("HOME", home)
-        .env("GOGC", "50")
+        .env("RILL_RUNTIME_DIR", &controllers)
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log.try_clone()?));
     #[cfg(target_os = "macos")]
     let mut dns = None;
-    process::supervise(
+    let mut controller_file = None;
+    let result = process::supervise(
         command,
         parent,
         &stage.join("stop"),
         Some(log),
         |child, cancelled| {
             let pid = child.id();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            controller_file = Some(controllers.join(format!("{pid}.json")));
+            let deadline = Instant::now() + Duration::from_secs(if tun { 30 } else { 15 });
             loop {
                 if let Some(status) = child.try_wait()? {
                     anyhow::bail!("内核在启动时退出（{status}）");
@@ -570,13 +591,19 @@ fn run_core(
                         && process::alive(parent),
                     "连接已取消"
                 );
-                if api.request("GET", "/version", None).is_ok() && listening() {
+                // rill binds the API before creating the TUN device. It can
+                // roll TUN back after a failure while the mixed port stays up.
+                if api
+                    .request("GET", "/configs", None)
+                    .is_ok_and(|state| controller_ready(&state, tun))
+                    && listening()
+                {
                     break;
                 }
-                ensure!(
-                    Instant::now() < deadline,
-                    "内核启动超时，请检查端口或配置。"
-                );
+                if Instant::now() >= deadline {
+                    ensure!(!tun, "TUN 未就绪，请检查设备权限、路由冲突和内核日志。");
+                    anyhow::bail!("内核启动超时，请检查端口或配置。");
+                }
                 thread::sleep(Duration::from_millis(50));
             }
             // The core has loaded the config; drop the copy holding credentials and the secret.
@@ -586,16 +613,19 @@ fn run_core(
             if tun {
                 dns = Some(SessionDns::new(
                     session.file_name().unwrap().to_str().unwrap(),
-                    config::dns_port(&parsed)?,
+                    dns_port.context("TUN 需要启用 DNS")?,
                 )?);
             }
             status(session, "running", Some(pid), parent)
         },
-    )?;
+    );
+    // A forced exit skips rill's cleanup of its controller credentials.
+    if let Some(path) = controller_file {
+        let _ = fs::remove_file(path);
+    }
+    result?;
     #[cfg(target_os = "macos")]
     drop(dns);
-    #[cfg(not(target_os = "macos"))]
-    let _ = tun;
     status(session, "stopped", None, parent)?;
     Ok(())
 }
@@ -786,6 +816,18 @@ mod macos_dns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn controller_availability_alone_does_not_mean_tun_is_running() {
+        use serde_json::json;
+        let off = json!({"tun":{"enable":false}});
+        let on = json!({"tun":{"enable":true}});
+        assert!(!controller_ready(&json!({}), true));
+        assert!(!controller_ready(&off, true));
+        assert!(controller_ready(&off, false));
+        assert!(controller_ready(&on, true));
+        assert!(!controller_ready(&on, false));
+    }
+
     fn sleeper(program: &Path) -> process::ManagedChild {
         let mut command = Command::new(program);
         #[cfg(unix)]

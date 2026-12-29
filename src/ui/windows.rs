@@ -437,7 +437,7 @@ impl Shell for Win {
         })
     }
     fn choose_profile(&self) -> Option<PathBuf> {
-        let filter: Vec<u16> = "mihomo YAML (*.yaml;*.yml)\0*.yaml;*.yml\0所有文件\0*.*\0\0"
+        let filter: Vec<u16> = "rill / mihomo YAML (*.yaml;*.yml)\0*.yaml;*.yml\0所有文件\0*.*\0\0"
             .encode_utf16()
             .collect();
         let title = wide("导入 YAML");

@@ -495,12 +495,6 @@ fn verify(new: &Path, app: &Path, version: &str) -> Result<()> {
         plist(new, "CFBundleShortVersionString")? == version,
         "安装包版本与发布版本不符。"
     );
-    ensure!(
-        new.join("Contents/Resources")
-            .join(supervisor::CORE)
-            .is_file(),
-        "安装包中缺少 mihomo 内核。"
-    );
     verify_runs(new, version)
 }
 #[cfg(not(target_os = "macos"))]
@@ -509,14 +503,25 @@ fn verify(new: &Path, _app: &Path, version: &str) -> Result<()> {
         fs::symlink_metadata(new).is_ok_and(|m| m.is_dir()),
         "安装包中缺少 FlowBar 目录。"
     );
-    ensure!(
-        new.join(supervisor::CORE).is_file(),
-        "安装包中缺少 mihomo 内核。"
-    );
     verify_runs(new, version)
 }
-/// Also proves the new executable runs on this machine.
+/// Earlier bundles used a text marker named rill. Verify both executables.
 fn verify_runs(new: &Path, version: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let resources = new.join("Contents/Resources");
+    #[cfg(not(target_os = "macos"))]
+    let resources = new;
+    let core = resources.join(supervisor::CORE);
+    ensure!(
+        fs::symlink_metadata(&core).is_ok_and(|m| m.is_file()),
+        "安装包中缺少 rill 内核。"
+    );
+    let core_version =
+        run(Command::new(core).arg("--version")).context("安装包中的 rill 内核无法运行。")?;
+    ensure!(
+        core_version.starts_with("rill "),
+        "安装包中的 rill 内核无效。"
+    );
     let output = run(Command::new(new.join(EXECUTABLE)).arg("--version"))?;
     ensure!(
         output.split_whitespace().nth(1) == Some(version),

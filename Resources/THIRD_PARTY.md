@@ -1,18 +1,12 @@
-FlowBar is a Rust native controller for mihomo: AppKit and ServiceManagement on macOS,
-Win32 on Windows, and GTK 4 with a StatusNotifierItem on Linux. It starts mihomo as a
-separate process. No Swift code or WebView is used by this build.
+FlowBar starts rill as a separate process. Its native UI uses AppKit and ServiceManagement
+on macOS, Win32 on Windows, and GTK 4 with a StatusNotifierItem on Linux.
 
-mihomo: https://github.com/MetaCubeX/mihomo (GPL-3.0, whose license text is LICENSE-GPL-3.0).
-Release builds bundle an unmodified mihomo release binary; the release notes name its version
-and link its source. A local build may instead copy the user's already installed mihomo
-executable, for example from Clash Verge. It is copied into the package, so Clash Verge is not
-needed at runtime. The bundled core's exact version can be checked with `mihomo -v`
-(Contents/Resources/mihomo on macOS, next to the FlowBar executable elsewhere).
-No modifications are made to the core's source.
-
-The file named `rill` (`rill.exe` on Windows) is not a program and is never run: it is a text
-placeholder that lets FlowBar 0.5.0 to 0.8.2, which bundled the rill core, update to this
-package.
+rill: https://github.com/best-shuke/rill (MIT, see LICENSE-RILL and NOTICE-RILL).
+Release builds enable XPro and include CORE-REVISION.txt and LICENSE-RILL-THIRD-PARTY.txt.
+The Windows release also includes LICENSE-WINTUN.txt for the embedded Wintun driver.
+Run rill --version to check the bundled core (Contents/Resources/rill on macOS,
+next to FlowBar elsewhere). The file named mihomo (mihomo.exe on Windows) is a text
+marker for older updaters and uninstallers.
 
 meta-rules-dat: https://github.com/MetaCubeX/meta-rules-dat (GPL-3.0, whose license text is
 LICENSE-GPL-3.0). Release builds bundle its geoip.metadb and geosite.dat (as GeoSite.dat),

@@ -19,3 +19,6 @@ __pycache__/
 /Package.resolved
 /scripts/build-swift.sh
 /scripts/icon.swift
+
+# Pinned rill checkout used by CI
+.rill/

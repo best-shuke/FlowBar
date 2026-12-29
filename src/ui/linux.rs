@@ -214,7 +214,7 @@ impl Shell for Linux {
             Some("取消"),
         );
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("mihomo YAML"));
+        filter.set_name(Some("rill / mihomo YAML"));
         for pattern in ["*.yaml", "*.yml", "*.YAML", "*.YML"] {
             filter.add_pattern(pattern);
         }
@@ -928,7 +928,7 @@ pub fn toggle_login() -> Result<()> {
         return remove_login();
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=FlowBar\nComment=mihomo 代理托盘\n{}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=FlowBar\nComment=rill 代理托盘\n{}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         exec_line()?
     );
     fs::create_dir_all(path.parent().unwrap())?;

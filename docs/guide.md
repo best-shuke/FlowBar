@@ -91,7 +91,7 @@ macOS 和 Linux 上，卸载前先在设置里关掉「登录时打开」，再�
 
 **macOS**：登录时打开用的是系统登录项，第一次开启时系统可能会让你去登录项设置里批准。TUN 模式改的系统 DNS 在断开后会自动恢复。
 
-**Windows**：左键点托盘图标打开设置，右键打开菜单。TUN 用的是 mihomo 自带的 Wintun，不用另装驱动。
+**Windows**：左键点托盘图标打开设置，右键打开菜单。TUN 使用 rill 内嵌的 Wintun，不用另装驱动。
 
 **Linux**：托盘基于 StatusNotifierItem，KDE Plasma 和 Xfce 直接能用，GNOME 需要 AppIndicator 扩展（Ubuntu 默认装了）。桌面没有托盘时，设置窗口就是主界面，关掉窗口会退出 FlowBar 并断开连接。TUN 通过 `pkexec` 提权，DNS 由 TUN 劫持，不会改系统的 DNS 设置。
 
@@ -117,7 +117,7 @@ macOS 和 Linux 上，卸载前先在设置里关掉「登录时打开」，再�
 
 导入的文件和已有配置同名（不区分大小写）时，可以替换原来的那份，比如订阅更新后；也可以另存为新配置，比如两个机场的文件都叫 `config.yaml`。不再需要的配置在「配置」子菜单里删除，只会删掉 FlowBar 保存的副本。
 
-FlowBar 在运行配置中关闭 mihomo 的 `profile.store-selected`，由 FlowBar 按配置恢复选择，避免内核把一份配置的同名策略组选择带到另一份。若节点提供者暂时没有返回上次选择的节点，菜单会显示「上次选择暂不可用」和内核当前出口。FlowBar 保留该选择，下次连接时再尝试恢复。也可以手动选择其他节点。
+FlowBar 在启动 rill 前用当前配置的选择重建 `selector-cache.json`，连接后再核对可用节点。这样切换配置时，同名策略组不会沿用上一份配置的选择。若节点提供者暂时没有返回上次选择的节点，菜单会显示「上次选择暂不可用」和内核当前出口。FlowBar 保留该选择，下次连接时再尝试恢复。也可以手动选择其他节点。
 
 几份配置共用 `Data/` 目录。如果两份配置的 file 类型 provider 用了同一个相对路径，后导入的会覆盖先导入的。
 
@@ -162,11 +162,7 @@ FlowBar 一次只手动测试一个组，避免多个组同时测试相同节点
 
 ### IPv6
 
-IPv6 默认关闭，不管导入的配置里怎么写：内核不用 IPv6 解析和连接，DNS 也不返回 IPv6 地址，网站都走 IPv4。用 TUN 时还会挡住 IPv6，免得它绕过代理：
-
-- **Linux**：IPv6 全部不可达。
-- **Windows**：拦截其他程序的 IPv6 连接，以及不经过 TUN 的 DNS 查询。个别需要直接访问局域网 DNS 的程序（比如虚拟机）可能因此受影响。
-- **macOS**：系统不支持这种拦截，但系统 DNS 由 FlowBar 接管，程序拿不到 IPv6 地址。
+IPv6 默认关闭。FlowBar 将运行配置的 `ipv6` 和 `dns.ipv6` 设为 `false`。Linux 的 TUN 同时启用 `strict-route`。当前 rill 只在 Linux 实现这项 IPv6 拦截，macOS 和 Windows 上使用独立解析器或 IPv6 地址的应用仍可能绕过 IPv4 TUN。
 
 需要 IPv6 时（比如节点地址是 IPv6），断开连接后在菜单里勾选「使用 IPv6」，内核和 DNS 就都会启用 IPv6，TUN 也会接管 IPv6 流量。没有托盘的 Linux 桌面可以把 `settings.json` 里的 `ipv6` 改成 `true`。
 
@@ -223,15 +219,15 @@ FlowBar 退出或更新后，上一次的内核可能还没停完，有时还会
 
 先检查订阅是否过期，尽量使用服务商提供的完整 mihomo 配置。多个节点可能共用同一个入口域名，公共 DNS 查不到入口地址时，整组测速可能在几毫秒内就失败。旧入口在专用 DNS 上也可能已失效，这时需要更新节点列表。
 
-如果 YAML 的 `proxies` 包含 `911-gt2-rs.com` 或 `911-gt3-rs.com` 下的节点，且没有指定上游 DNS、解析策略或回退服务器，FlowBar 会在运行配置中为相应域名添加 [mihomo 节点 DNS 策略](https://wiki.metacubex.one/config/dns/#proxy-server-nameserver-policy)。这些节点通过直连访问 MESL 的 `zone.rlose.com` 和 `radar.rlose.com`，网站和其他节点仍使用原来的默认解析方式。原始文件保持不变，处理记录见 `session.log`。在本地代理模式下，显式设置的 `dns.enable: false` 会保留。
+如果节点位于 `911-gt2-rs.com` 或 `911-gt3-rs.com` 下，且未配置上游 DNS、策略或回退服务器，FlowBar 会为这些节点的完整主机名生成 `dns.nameserver-policy`，通过直连使用 MESL 的专用 DNS。其他域名沿用默认解析器。本地代理模式会尊重显式的 `dns.enable: false`。
 
-空列表、空策略表和空值按未配置处理。如果已经为对应的 MESL 域名设置了 `proxy-server-nameserver-policy`，却缺少启用它所需的 `proxy-server-nameserver`，FlowBar 会优先用现有的 `nameserver` 补齐基础解析器，保留自定义策略。对于其他自定义 DNS 配置，请检查这两项，避免解析节点的 DNS 请求依赖该节点本身。
+rill 的独立节点解析器不读取 `proxy-server-nameserver-policy`。对于静态节点，FlowBar 会把精确主机名、`+.` 后缀和单层 `*.` 策略转换为主解析器中对应主机名的规则。未匹配的节点沿用指定的 `proxy-server-nameserver`。同一主机名已有的 `nameserver-policy` 优先。使用动态节点提供者或启用 `respect-rules` 时会保留独立解析器，此时自定义节点策略无法转换，详情见 `session.log`。
 
-**从 rill 版本升级后，or-zgo 配置报 `unknown protocol: muxcool` 或有 XPro 节点**
+**从 mihomo 迁移后，配置检查报错**
 
-mihomo 不支持 `smux.protocol: muxcool`。FlowBar 会在运行配置里关闭 VLESS/VMess 节点的这层多路复用，保留节点的普通连接；其他受支持的 smux 设置保持原样。旧版遇到这个错误时，可先删除对应节点里的 `smux` 块。不要直接换成 `smux`、`yamux` 或 `h2mux`，它们需要服务端支持对应协议。
+FlowBar 默认启用 rill 严格检查，避免不支持的节点或规则被静默忽略。请根据报错检查协议和字段。显式指定 `strict: false` 会允许内核跳过部分无效配置，可能改变流量去向。配置检查时 rill 会在 `validation.log` 中写入兼容性报告，列出部分忽略或降级的设置。
 
-XPro 是旧 rill 内核的扩展，当前内核不能连接这类节点，FlowBar 会跳过它们，并清理策略组里指向已删除节点的引用。原始 YAML 不会被修改，处理详情见 `session.log`。请选一个仍受支持且实际可用的节点；如果配置里的 DNS 写了 `#proxy`，还需要检查 `proxy` 策略组选中的节点，因为 DNS 也依赖它。
+标准构建保留 VLESS / VMess 的 `smux.protocol: muxcool` 以及 XPro 节点。XPro 的 `key-file` 需要可读的 32 字节设备密钥。相对路径以运行时的 `Data/` 为基准，导入 YAML 不会自动复制密钥。内核使用内置插件，FlowBar 禁止配置启动外部插件。其他协议差异见 [rill 迁移说明](https://github.com/best-shuke/rill/blob/main/docs/migration-from-go-mihomo.md)。
 
 **节点能用，但连同一服务器的 SSH 超时**
 
@@ -243,7 +239,7 @@ XPro 是旧 rill 内核的扩展，当前内核不能连接这类节点，FlowBa
 
 配置里用到 `GEOIP`、`GEOSITE` 或 `IP-ASN` 规则时，内核必须先有对应的数据库才能启动。安装包自带 `geoip.metadb` 和 `GeoSite.dat`，第一次连接时直接复制到用户数据目录的 `Data/` 下，不用下载。
 
-其他数据库（`ASN.mmdb`，以及 `geodata-mode: true` 时的 `GeoIP.dat`）由 FlowBar 在连接前下载。这时节点还没启动，只能直连。FlowBar 会先测一遍几个下载源的速度：配置里写了 `geox-url` 且能连上，就优先用它；其余按速度依次是 GitHub 和 jsDelivr 的几个镜像，一个失败就换下一个。每个下载源的结果记在 `Sessions/<会话 ID>/download.log`。下载不完整的文件会被删掉重下，不会一直卡在同一个坏文件上。下载时不会读取终端里设置的代理环境变量。
+其他数据库（`ASN.mmdb`，以及 `geodata-mode: true` 时的 `GeoIP.dat`）由 FlowBar 在连接前下载。这时节点还没启动，只能直连。FlowBar 会先测一遍几个下载源的速度：配置里写了 `geodata.url` 或 `geox-url` 且能连上，就优先用它；其余按速度依次是 GitHub 和 jsDelivr 的几个镜像，一个失败就换下一个。每个下载源的结果记在 `Sessions/<会话 ID>/download.log`。下载不完整的文件会被删掉重下，不会一直卡在同一个坏文件上。下载时不会读取终端里设置的代理环境变量。
 
 都下载不下来的话，先停止连接，把其他客户端里现成的数据库复制到用户数据目录的 `Data/` 下，再重新连接。也可以把数据库和 YAML 放在同一个目录，然后重新导入。文件名要对得上：
 
@@ -251,6 +247,6 @@ XPro 是旧 rill 内核的扩展，当前内核不能连接这类节点，FlowBa
 | --- | --- |
 | `GEOIP` | `Country.mmdb`、`geoip.metadb` 或 `geoip.db`；配置了 `geodata-mode: true` 时用 `GeoIP.dat` |
 | `GEOSITE` | `GeoSite.dat` |
-| `IP-ASN` | `ASN.mmdb` |
+| `IP-ASN` | `GeoLite2-ASN.mmdb` 或 `ASN.mmdb` |
 
 mmdb 和 dat 是两种格式，改文件名不能互换。配置检查的完整输出在 `Sessions/<会话 ID>/validation.log`。

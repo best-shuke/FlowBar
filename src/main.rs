@@ -48,7 +48,10 @@ fn entry() -> Result<()> {
         Some("--tun-helper") if arguments.len() == 2 => privileged::serve(arguments[1].parse()?)?,
         #[cfg(target_os = "macos")]
         Some("--tun-helper-smoke") => privileged::smoke()?,
-        Some("--version") => println!("FlowBar {} (Rust, {TOOLKIT})", env!("CARGO_PKG_VERSION")),
+        Some("--version") => println!(
+            "FlowBar {} (Rust, {TOOLKIT}, rill)",
+            env!("CARGO_PKG_VERSION")
+        ),
         #[cfg(unix)]
         Some("--tun-launch") if arguments.len() == 4 => {
             supervisor::root_launch(arguments[1].parse()?, arguments[2].parse()?, &arguments[3])?

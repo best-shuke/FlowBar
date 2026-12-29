@@ -54,7 +54,7 @@ Function ${un}CloseFlowBar
     ${For} $0 1 80
         Delete "$INSTDIR\FlowBar.exe"
         Delete "$INSTDIR\mihomo.exe"
-        ; The core FlowBar 0.5.0 to 0.8.2 ran, or the placeholder that replaced it.
+        ; Both names may be present when upgrading.
         Delete "$INSTDIR\rill.exe"
         ${IfNot} ${FileExists} "$INSTDIR\FlowBar.exe"
         ${AndIfNot} ${FileExists} "$INSTDIR\mihomo.exe"
@@ -105,7 +105,7 @@ SectionEnd
 Function un.onInit
     StrCpy $0 "$INSTDIR" "" -8
     ${If} $0 != "\FlowBar"
-    ${OrIfNot} ${FileExists} "$INSTDIR\mihomo.exe"
+    ${OrIfNot} ${FileExists} "$INSTDIR\rill.exe"
         MessageBox MB_ICONSTOP "找不到 FlowBar 的安装目录。" /SD IDOK
         Abort
     ${EndIf}

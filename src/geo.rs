@@ -46,7 +46,7 @@ static GEOSITE: Geo = Geo {
 };
 static ASN: Geo = Geo {
     label: "ASN.mmdb",
-    names: &["ASN.mmdb"],
+    names: &["ASN.mmdb", "GeoLite2-ASN.mmdb"],
     key: "asn",
     remote: "GeoLite2-ASN.mmdb",
 };
@@ -62,9 +62,14 @@ const NULL: &str = "NUL";
 #[cfg(not(windows))]
 const NULL: &str = "/dev/null";
 
-/// The databases that inline rules and DNS need and `data` lacks in a usable form.
-/// Providers are loaded by the core itself; its live log remains authoritative.
-pub fn missing(yaml: &str, data: &Path) -> Result<Vec<&'static Geo>> {
+/// Resolve database needs while the YAML tree is already in memory. Do not
+/// retain that tree or reparse it for each download.
+pub struct Requirement {
+    pub geo: &'static Geo,
+    pub url: Option<String>,
+}
+
+pub fn required(root: &Value) -> Vec<Requirement> {
     fn rule_uses(value: &Value, kinds: &[&str]) -> bool {
         match value {
             Value::String(rule) => rule.split(['(', ')']).any(|part| {
@@ -89,7 +94,6 @@ pub fn missing(yaml: &str, data: &Path) -> Result<Vec<&'static Geo>> {
             _ => false,
         }
     }
-    let root = config::parse(yaml)?;
     let uses =
         |kinds: &[&str]| rule_uses(&root["rules"], kinds) || rule_uses(&root["sub-rules"], kinds);
     let dns = &root["dns"];
@@ -113,13 +117,29 @@ pub fn missing(yaml: &str, data: &Path) -> Result<Vec<&'static Geo>> {
         (&GEOSITE, site),
         (&ASN, uses(&["IP-ASN", "SRC-IP-ASN"])),
     ];
-    let mut missing = vec![];
-    for (geo, needed) in candidates {
-        if needed && !files(geo, data)?.iter().any(|path| valid(geo, path)) {
-            missing.push(geo);
-        }
-    }
-    Ok(missing)
+    candidates
+        .into_iter()
+        .filter_map(|(geo, needed)| {
+            // When rill is given a custom path it handles that file itself.
+            if !needed
+                || (geo.key != "geoip" && root["geodata"][format!("{}-path", geo.key)].is_string())
+            {
+                return None;
+            }
+            let url = (geo.key != "geoip")
+                .then(|| root["geodata"]["url"][geo.key].as_str())
+                .flatten()
+                .or_else(|| root["geox-url"][geo.key].as_str())
+                .map(str::to_owned);
+            Some(Requirement { geo, url })
+        })
+        .collect()
+}
+
+pub fn missing(geo: &Geo, data: &Path) -> Result<bool> {
+    // A broken alias may be opened before a usable copy.
+    let copies = files(geo, data)?;
+    Ok(copies.is_empty() || copies.iter().any(|path| !valid(geo, path)))
 }
 /// The regular files in `data` that the core would open for `geo`.
 fn files(geo: &Geo, data: &Path) -> Result<Vec<PathBuf>> {
@@ -188,8 +208,16 @@ fn protobuf(bytes: &[u8]) -> bool {
 /// For a database `missing` reported: removes its unusable files, which the core would open
 /// before a new copy, then copies in the one bundled in `resources` if this build has it.
 pub fn install_bundled(geo: &Geo, resources: &Path, data: &Path) -> Result<bool> {
+    let mut usable = false;
     for path in files(geo, data)? {
-        fs::remove_file(path)?;
+        if valid(geo, &path) {
+            usable = true;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    if usable {
+        return Ok(true);
     }
     let bundled = resources.join(geo.names[0]);
     if !valid(geo, &bundled) {
@@ -204,7 +232,7 @@ pub fn install_bundled(geo: &Geo, resources: &Path, data: &Path) -> Result<bool>
 /// download to the core.
 pub fn download(
     geo: &Geo,
-    yaml: &str,
+    configured: Option<String>,
     data: &Path,
     stage: &Path,
     cancelled: &AtomicBool,
@@ -214,9 +242,6 @@ pub fn download(
     if update::curl_command().is_err() {
         return Ok(false);
     }
-    let configured = config::parse(yaml)?["geox-url"][geo.key]
-        .as_str()
-        .map(str::to_owned);
     let mut urls: Vec<String> = configured.iter().cloned().collect();
     for mirror in MIRRORS {
         let url = format!("{mirror}{}", geo.remote);
@@ -322,7 +347,7 @@ fn fetch(
     cancelled: &AtomicBool,
     pid: &AtomicU32,
 ) -> Result<Option<String>> {
-    command.arg(url);
+    command.arg("--url").arg(url);
     let path = log.with_file_name(format!("curl-{}.log", Uuid::new_v4()));
     let result = process::command_logged(command, timeout, cancelled, pid, &path, |_| {});
     let output = fs::read_to_string(&path).unwrap_or_default();
@@ -333,20 +358,19 @@ fn fetch(
         Ok(result) => format!("失败（{}）", result.status),
         Err(error) => format!("失败（{error}）"),
     };
-    let mut entry = format!("[{label}] {url}：{outcome}\n{output}");
-    if !entry.ends_with('\n') {
-        entry.push('\n');
-    }
-    crate::logging::record(log, entry);
+    // Custom Geo URLs can carry credentials in their authority, path or query.
+    // Keep curl's raw diagnostics and URLs out of the persistent session log.
+    crate::logging::record(log, format!("[{label}] {}：{outcome}", host(url)));
     Ok(result
         .is_ok_and(|result| result.status.success())
         .then_some(output))
 }
 fn host(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or(url)
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit('@').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("自定义源")
 }
 
 #[cfg(test)]
@@ -356,16 +380,43 @@ mod tests {
     const MMDB_FILE: &[u8] = b"\xAB\xCD\xEFMaxMind.com";
     const DAT_FILE: &[u8] = &[0x0A, 0x00];
 
+    fn missing_labels(yaml: &str, data: &Path) -> Vec<&'static str> {
+        required(&config::parse(yaml).unwrap())
+            .into_iter()
+            .filter(|item| missing(item.geo, data).unwrap())
+            .map(|item| item.geo.label)
+            .collect()
+    }
+
+    #[test]
+    fn geo_progress_omits_credentials_and_tokens() {
+        assert_eq!(
+            host("https://user:pass@geo.test:443/key?token=x"),
+            "geo.test:443"
+        );
+        assert_eq!(host("https://geo.test?token=x"), "geo.test");
+        assert_eq!(host("invalid"), "自定义源");
+    }
+
+    #[test]
+    fn rill_geo_overrides_take_precedence() {
+        let root = config::parse(
+            "proxies: []
+rules: ['GEOIP,CN,DIRECT', 'GEOSITE,cn,DIRECT', 'IP-ASN,123,DIRECT']
+geodata: {mmdb-path: ./custom.mmdb, url: {geosite: https://preferred.test}}
+geox-url: {geosite: https://fallback.test, asn: https://asn.test}",
+        )
+        .unwrap();
+        let items = required(&root);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url.as_deref(), Some("https://preferred.test"));
+        assert_eq!(items[1].url.as_deref(), Some("https://asn.test"));
+    }
+
     #[test]
     fn preflights_geo_rules_modes_aliases_and_dns() {
         let data = tempfile::tempdir().unwrap();
-        let missing = |yaml: &str| -> Vec<_> {
-            super::missing(yaml, data.path())
-                .unwrap()
-                .iter()
-                .map(|geo| geo.label)
-                .collect()
-        };
+        let missing = |yaml: &str| missing_labels(yaml, data.path());
         let yaml =
             "proxies: []\nrules: ['GEOIP,CN,DIRECT', 'GEOSITE,cn,DIRECT', 'IP-ASN,123,DIRECT']\n";
         assert_eq!(
@@ -393,13 +444,7 @@ mod tests {
         assert_eq!(missing(yaml), ["GeoSite.dat"]);
 
         let empty = tempfile::tempdir().unwrap();
-        let check = |yaml: &str| -> Vec<_> {
-            super::missing(yaml, empty.path())
-                .unwrap()
-                .iter()
-                .map(|geo| geo.label)
-                .collect()
-        };
+        let check = |yaml: &str| missing_labels(yaml, empty.path());
         assert!(check("proxies: []\nrules: ['GEOIP,LAN,DIRECT', 'MATCH,DIRECT']").is_empty());
         assert_eq!(
             check("proxies: []\nsub-rules:\n  cn: ['AND,((NETWORK,TCP),(SRC-GEOIP,CN)),DIRECT']"),
@@ -459,6 +504,22 @@ mod tests {
         assert!(!valid(&GEOSITE, &path));
     }
     #[test]
+    fn repairs_shadowed_databases_without_replacing_the_valid_copy() {
+        let resources = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        for geo in [&MMDB, &ASN] {
+            let good = data.path().join(geo.names[0]);
+            let broken = data.path().join(geo.names[1]);
+            fs::write(&good, MMDB_FILE).unwrap();
+            fs::write(&broken, b"partial").unwrap();
+            assert!(missing(geo, data.path()).unwrap());
+            assert!(install_bundled(geo, resources.path(), data.path()).unwrap());
+            assert!(!broken.exists());
+            assert_eq!(fs::read(good).unwrap(), MMDB_FILE);
+            assert!(!missing(geo, data.path()).unwrap());
+        }
+    }
+    #[test]
     fn replaces_unusable_copies_with_the_bundled_database() {
         let resources = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -477,11 +538,7 @@ mod tests {
             MMDB_FILE
         );
         assert!(data.path().join(".geoip.metadb.part").exists());
-        assert!(
-            super::missing("proxies: []\nrules: [GEOIP,CN,DIRECT]", data.path())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(missing_labels("proxies: []\nrules: [GEOIP,CN,DIRECT]", data.path()).is_empty());
 
         // A damaged bundle is not copied.
         fs::write(resources.path().join("GeoSite.dat"), [0x0A, 0x05]).unwrap();

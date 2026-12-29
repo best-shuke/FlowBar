@@ -1,0 +1,65 @@
+name: Build pinned rill core
+description: Build the fixed core with XPro and verify the native binary before packaging
+inputs:
+  target:
+    description: Core target triple
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Read pinned revision
+      id: pin
+      shell: bash
+      run: |
+        revision="$(tr -d '\r\n' < scripts/rill-revision)"
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v5
+      with:
+        repository: best-shuke/rill
+        ref: ${{ steps.pin.outputs.revision }}
+        path: .rill
+    - name: Install pinned Rust
+      env:
+        RILL_REVISION: ${{ steps.pin.outputs.revision }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' .rill/rust-toolchain.toml | head -n1)
+        test -n "$tc"
+        test "$(git -C .rill rev-parse HEAD)" = "$RILL_REVISION"
+        if ! command -v rustup >/dev/null; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+        rustup toolchain install "$tc" --profile minimal --component clippy,rustfmt --no-self-update
+        rustup target add --toolchain "$tc" "${{ inputs.target }}"
+        echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+    - name: Install NASM for BoringSSL
+      if: runner.os == 'Windows'
+      uses: ilammy/setup-nasm@v1
+      with:
+        version: 2.16.01
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          . -> target
+          .rill -> target
+        key: core-${{ inputs.target }}
+        cache-on-failure: true
+    - name: Install Zig
+      if: contains(inputs.target, 'linux-musl')
+      uses: mlugg/setup-zig@v1
+      with:
+        version: 0.13.0
+    - name: Install cargo-zigbuild
+      if: contains(inputs.target, 'linux-musl')
+      shell: bash
+      run: cargo install --locked cargo-zigbuild
+    - name: Build and verify core
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/.rill/target
+      shell: bash
+      run: |
+        ./scripts/build-core.sh "$GITHUB_WORKSPACE/.rill" "$RUNNER_TEMP/rill" "${{ inputs.target }}"

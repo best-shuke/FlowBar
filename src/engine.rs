@@ -200,11 +200,13 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("请先导入完整的 YAML 配置。"))?;
     let config::Runtime {
         yaml: runtime,
+        databases,
         groups,
         provider_groups,
         rules,
         notes,
     } = config::render(&yaml, &run.settings, &run.api.secret)?;
+    drop(yaml);
     let _ = run.order.set(groups);
     let _ = run.rules.set(rules);
     for note in &notes {
@@ -219,19 +221,21 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
     let config_file = run.stage.join("config.yaml");
     ensure!(!run.cancelled.load(Ordering::SeqCst), "操作已取消");
     config::private_write(&config_file, runtime.as_bytes())?;
+    drop(runtime);
     let data = config::home().join("Data");
     config::private_dir(&data)?;
     let core = supervisor::core()?;
     run.diagnostic(format!("core={} data={}", core.display(), data.display()));
-    ensure!(core.is_file(), "应用中缺少 mihomo 内核，请重新打包。");
+    ensure!(core.is_file(), "应用中缺少 rill 内核，请重新打包。");
     let resources = supervisor::resources()?;
     let progress = |message: String| emit(Event::Progress(run.id.clone(), message));
     let mut missing = vec![];
-    for geo in geo::missing(&runtime, &data)? {
-        if !geo::install_bundled(geo, &resources, &data)?
+    for geo::Requirement { geo, url } in databases {
+        if geo::missing(geo, &data)?
+            && !geo::install_bundled(geo, &resources, &data)?
             && !geo::download(
                 geo,
-                &runtime,
+                url,
                 &data,
                 &run.stage,
                 &run.cancelled,
@@ -250,13 +254,12 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
     }
     let mut validate = Command::new(&core);
     process::clean_env(&mut validate)
-        .arg("-t")
+        .args(["-t", "--no-external-plugins", "--compat-report"])
         .arg("-d")
         .arg(&data)
         .arg("-f")
         .arg(&config_file)
-        .current_dir(&data)
-        .env("GOGC", "50");
+        .current_dir(&data);
     if let Some(home) = std::env::var_os("HOME") {
         validate.env("HOME", home);
     }
@@ -296,6 +299,7 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
         "configuration validation passed: {}",
         output.status
     ));
+    drop(output);
     let mut helper = None;
     if run.settings.tun {
         emit(Event::Progress(
@@ -432,8 +436,7 @@ fn worker(run: &Run, emit: &Emit) -> Result<()> {
     }
 }
 
-/// The core logs the actual resource, in mihomo's words, even when a provider or DNS triggers
-/// the download.
+/// Identify the Geo database the core is downloading.
 fn validation_progress(log: &str) -> Option<String> {
     for line in log.lines().rev() {
         let line = line.to_ascii_lowercase();
@@ -495,39 +498,24 @@ pub(crate) fn selectable(groups: &[Group], group: &str, choice: &str) -> bool {
         .iter()
         .any(|g| g.name == group && g.selectable() && g.choices.iter().any(|c| c == choice))
 }
-/// The last error mihomo logged, in its own words. Its log lines read
-/// `time="…" level=error msg="…"`, with the message quoted Go-style.
+/// rill emits an anyhow error on stderr and a tracing event on stdout.
+/// Prefer that cause over a supervisor message about the resulting exit.
 fn core_error(log: &str) -> Option<String> {
-    log.lines()
-        .rev()
-        .find_map(|line| {
-            let level = ["level=error", "level=fatal"]
-                .iter()
-                .any(|marker| line.contains(marker));
-            if !level {
-                return None;
-            }
-            let quoted = &line[line.find("msg=\"")? + 5..];
-            let mut message = String::new();
-            let mut characters = quoted.chars();
-            while let Some(c) = characters.next() {
-                match c {
-                    '"' => break,
-                    '\\' => match characters.next()? {
-                        'n' | 't' => message.push(' '),
-                        other => message.push(other),
-                    },
-                    c => message.push(c),
-                }
-            }
-            let message = message.trim().to_owned();
-            (!message.is_empty()).then_some(message)
-        })
+    let lines = || log.lines().rev().map(str::trim);
+    lines()
+        .find_map(|line| line.strip_prefix("Error: ").filter(|s| !s.is_empty()))
         .or_else(|| {
-            log.lines()
-                .rev()
-                .find_map(|line| line.strip_prefix("FlowBar: ").map(str::to_owned))
+            lines().find_map(|line| {
+                let (_, error) = line.split_once(" ERROR ")?;
+                Some(
+                    error
+                        .split_once(" error=")
+                        .map_or(error, |(_, reason)| reason),
+                )
+            })
         })
+        .or_else(|| lines().find_map(|line| line.strip_prefix("FlowBar: ")))
+        .map(str::to_owned)
 }
 /// A failure's first line names its cause; a long one continues below, where the dialog
 /// shows it in full.
@@ -756,22 +744,16 @@ mod validation_tests {
             ),
             "配置检查失败，请打开日志查看原因。"
         );
-        // mihomo's own reason replaces the bare pointer to the log.
-        let rejected = r#"time="2026-11-04T10:00:00+08:00" level=error msg="proxy 3: unsupport proxy type: xpro"
-configuration file config.yaml test failed"#;
+        let rejected = "2026-12-29T08:50:57Z ERROR rill: rill stopped with an error error=unsupported proxy type: bad\nError: unsupported proxy type: bad\nFlowBar: stopped";
         assert_eq!(
             validation_error(rejected, &data, "配置检查失败"),
-            "配置检查失败：proxy 3: unsupport proxy type: xpro"
-        );
-        let quoted = format!(
-            "{finished}\n{}",
-            r#"time="x" level=error msg="rules[0] [MATCH,\"节点\"] error: proxy [节点] not found""#
+            "配置检查失败：unsupported proxy type: bad"
         );
         assert_eq!(
-            validation_error(&quoted, &data, "配置检查失败"),
-            "配置检查失败：rules[0] [MATCH,\"节点\"] error: proxy [节点] not found"
+            core_error("time ERROR rill: startup failed error=port busy").as_deref(),
+            Some("port busy")
         );
-        let long = format!(r#"level=fatal msg="{}""#, "x".repeat(200));
+        let long = format!("Error: {}", "x".repeat(200));
         let message = validation_error(&long, &data, "配置检查失败");
         let (summary, detail) = message.split_once('\n').unwrap();
         assert!(summary.starts_with("配置检查失败：xxx") && summary.ends_with('…'));

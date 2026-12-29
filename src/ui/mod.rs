@@ -478,7 +478,7 @@ impl App {
                 ensure!(self.stopped(), "请先停止连接，再导入配置。");
                 match shell.alert(
                     "导入配置",
-                    "可以导入本机的 mihomo YAML 文件，或者粘贴订阅链接。订阅会自动更新。",
+                    "可以导入本机的 rill / mihomo YAML 文件，或者粘贴订阅链接。订阅会自动更新。",
                     &["选择 YAML 文件…", "从订阅链接导入…", "取消"],
                 ) {
                     0 => self.import(shell)?,
@@ -1742,7 +1742,7 @@ impl App {
             stats: match (&ui.summary, subscription_status(&ui)) {
                 (Some(summary), Some(status)) => format!("{summary} · {status}"),
                 (Some(summary), None) => summary.clone(),
-                (None, _) => "导入 mihomo YAML 配置或订阅链接后即可连接。".into(),
+                (None, _) => "导入 rill / mihomo YAML 配置或订阅链接后即可连接。".into(),
             },
             editable: stopped,
             tun: ui.settings.tun,

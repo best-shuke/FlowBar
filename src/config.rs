@@ -18,13 +18,13 @@ use uuid::Uuid;
 pub const DATA_DIR: &str = "Library/Application Support/FlowBar";
 #[cfg(target_os = "linux")]
 pub const DATA_DIR: &str = ".local/share/flowbar";
-/// macOS names TUN devices `utun<N>` and mihomo replaces any other name with the next free
+/// macOS names TUN devices `utun<N>` and rill replaces any other name with the next free
 /// one, so FlowBar leaves the choice to the core there.
 #[cfg(not(target_os = "macos"))]
 const TUN_DEVICE: &str = "FlowBar";
-/// Proxy types the bundled mihomo cannot load: rill's XPro, which FlowBar 0.5 to 0.8 ran.
-const UNSUPPORTED_PROXY_TYPES: &[&str] = &["xpro"];
-/// Policies mihomo defines itself, which groups and rules may name.
+/// Runtime-only data passed to the supervisor, never taken from an import.
+pub const SELECTIONS: &str = "x-flowbar-selections";
+/// Built-in policies available to groups and rules.
 pub(crate) const BUILTIN_POLICIES: &[&str] = &[
     "DIRECT",
     "REJECT",
@@ -34,7 +34,7 @@ pub(crate) const BUILTIN_POLICIES: &[&str] = &[
     "PASS-RULE",
     "GLOBAL",
 ];
-/// The log level when the profile sets none, mihomo's own default.
+/// The log level when the profile sets none, rill's own default.
 const DEFAULT_LOG_LEVEL: &str = "info";
 const TUN_NAMESERVERS: [&str; 2] = ["223.5.5.5", "1.1.1.1"];
 // MESL's full profiles include these DoH endpoints. Node-only exports can omit them.
@@ -49,6 +49,7 @@ pub const GEO_NAMES: &[&str] = &[
     "geosite.dat",
     "Country.mmdb",
     "ASN.mmdb",
+    "GeoLite2-ASN.mmdb",
     "GeoIP.dat",
     "GeoSite.dat",
     "geoip.metadb",
@@ -424,7 +425,7 @@ pub fn parse(yaml: &str) -> Result<Value> {
     root.apply_merge().context("YAML 锚点或合并规则无效")?;
     let mapping = root
         .as_mapping()
-        .context("请选择完整的 mihomo YAML 配置。")?;
+        .context("请选择完整的 rill / mihomo YAML 配置。")?;
     ensure!(
         mapping.keys().all(Value::is_string),
         "YAML 顶层字段必须是字符串。"
@@ -513,6 +514,7 @@ pub fn runtime(yaml: &str, settings: &Settings, secret: &str) -> Result<String> 
 }
 /// A runtime config and what FlowBar changed in the profile to make the core load it.
 pub struct Runtime {
+    pub databases: Vec<crate::geo::Requirement>,
     pub rules: Vec<String>,
     pub groups: Vec<String>,
     pub provider_groups: std::collections::HashSet<String>,
@@ -534,6 +536,7 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         "external-controller-pipe",
         "external-controller-cors",
         "listeners",
+        "subscriptions",
         "tunnels",
         "tuic-server",
         "ss-config",
@@ -563,9 +566,20 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    // mihomo stores choices by group name in the shared data directory.
-    // FlowBar already restores them per profile, including the GLOBAL selector.
+    // rill persists selectors independently of profile.store-selected. Pass only
+    // this profile's choices, so even the first DNS and provider dials use them.
+    set(
+        map,
+        SELECTIONS,
+        serde_yaml_ng::to_value(&settings.selections)?,
+    );
     set(section(map, "profile")?, "store-selected", false);
+    // Reject invalid routes instead of silently dropping them. FlowBar already
+    // keeps bounded per-session logs, so skip the second SQLite log by default.
+    map.entry(Value::from("strict")).or_insert(true.into());
+    section(map, "logbook")?
+        .entry(Value::from("enable"))
+        .or_insert(false.into());
     set(map, "mixed-port", settings.proxy_port);
     for name in ["port", "socks-port", "redir-port", "tproxy-port"] {
         set(map, name, 0);
@@ -579,7 +593,7 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
     );
     set(map, "secret", secret);
     set(map, "mode", settings.mode.as_str());
-    // The profile's own log level; a missing or invalid one gets mihomo's default.
+    // The profile's own log level; a missing or invalid one gets rill's default.
     let level = map
         .get("log-level")
         .and_then(Value::as_str)
@@ -587,7 +601,6 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         .filter(|level| ["silent", "error", "warning", "info", "debug"].contains(&level.as_str()))
         .unwrap_or_else(|| DEFAULT_LOG_LEVEL.into());
     set(map, "log-level", level);
-    set(map, "geodata-loader", "memconservative");
     // FlowBar's setting decides IPv6, whatever the profile says.
     set(map, "ipv6", settings.ipv6);
     if settings.tun {
@@ -610,24 +623,21 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         {
             tun.remove("device");
         }
+        tun.remove("outbound-interface");
         set(tun, "auto-route", true);
         set(tun, "auto-detect-interface", true);
+        #[cfg(target_os = "linux")]
         tun.entry(Value::from("stack"))
             .or_insert(Value::from("mixed"));
         tun.entry(Value::from("dns-hijack"))
             .or_insert(serde_yaml_ng::to_value(["any:53", "tcp://any:53"])?);
-        // Without IPv6 the TUN routes only IPv4. Strict routing makes IPv6 unreachable on
-        // Linux and blocks it on Windows, so IPv6 traffic cannot bypass the proxy; macOS
-        // has no strict routing, but its system DNS answers through the core.
+        // rill implements strict-route IPv6 blocking on Linux only.
+        #[cfg(target_os = "linux")]
         if !settings.ipv6 {
             set(tun, "strict-route", true);
         }
     }
-    if repair_mesl_dns(map, settings.tun)? {
-        notes.push(
-            "已为 MESL 节点域名启用专用 DNS。若整组仍然失败，请更新订阅以获取最新节点。".into(),
-        );
-    }
+    adapt_node_dns(map, settings.tun, &mut notes)?;
     let dns = section(map, "dns")?;
     set(dns, "listen", format!("127.0.0.1:{}", settings.dns_port));
     set(dns, "ipv6", settings.ipv6);
@@ -655,6 +665,7 @@ pub fn render(yaml: &str, settings: &Settings, secret: &str) -> Result<Runtime> 
         provider_groups.insert("GLOBAL".into());
     }
     Ok(Runtime {
+        databases: crate::geo::required(&root),
         rules,
         provider_groups,
         groups: group_names(&root),
@@ -673,82 +684,131 @@ fn has_dns_setting(dns: &Mapping, key: &str) -> bool {
     }
 }
 
-/// Only fill in missing DNS settings. Never send website lookups or other
-/// providers' server names to MESL, even when the profile mixes providers.
-fn repair_mesl_dns(map: &mut Mapping, tun: bool) -> Result<bool> {
-    let Some(proxies) = map.get("proxies").and_then(Value::as_sequence) else {
-        return Ok(false);
-    };
-    let mut policy = Mapping::new();
-    for domain in MESL_DOMAINS {
-        let suffix = format!(".{domain}");
-        if proxies
-            .iter()
-            .filter_map(|p| p["server"].as_str())
-            .any(|server| {
-                server
-                    .trim()
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase()
-                    .ends_with(&suffix)
-            })
-        {
-            set(
-                &mut policy,
-                &format!("+.{domain}"),
-                serde_yaml_ng::to_value(MESL_NAMESERVERS)?,
-            );
+/// Resolve simple node policies from most to least specific. Keep wildcard
+/// patterns out of the main resolver so unrelated websites are unaffected.
+fn node_policy<'a>(policy: &'a Mapping, host: &str) -> Option<&'a Value> {
+    if let Some(exact) = policy.get(host) {
+        return Some(exact);
+    }
+    let mut suffix = host;
+    while let Some((_, parent)) = suffix.split_once('.') {
+        if let Some(value) = policy.get(format!("+.{suffix}")) {
+            return Some(value);
         }
+        if suffix == host {
+            if let Some(value) = policy.get(format!("*.{parent}")) {
+                return Some(value);
+            }
+        }
+        suffix = parent;
     }
-    if policy.is_empty() {
-        return Ok(false);
-    }
-    let dns = section(map, "dns")?;
-    if (!tun && dns.get("enable").and_then(Value::as_bool) == Some(false))
-        || has_dns_setting(dns, "proxy-server-nameserver")
-    {
-        return Ok(false);
-    }
-    // mihomo ignores a node policy without a base resolver. If the profile
-    // supplied its own MESL policy, activate that exact policy without replacing it.
-    let has_mesl_policy = dns
-        .get("proxy-server-nameserver-policy")
-        .and_then(Value::as_mapping)
-        .is_some_and(|existing| policy.keys().any(|key| existing.contains_key(key)));
-    if !has_mesl_policy
-        && [
-            "nameserver",
-            "nameserver-policy",
-            "proxy-server-nameserver-policy",
-            "fallback",
-        ]
-        .iter()
-        .any(|key| has_dns_setting(dns, key))
-    {
-        return Ok(false);
-    }
-    let base = if has_dns_setting(dns, "nameserver") {
-        dns["nameserver"].clone()
-    } else if tun {
-        serde_yaml_ng::to_value(TUN_NAMESERVERS)?
-    } else {
-        serde_yaml_ng::to_value(["system"])?
-    };
-    set(dns, "enable", true);
-    set(dns, "nameserver", base.clone());
-    set(dns, "proxy-server-nameserver", base);
-    if !has_mesl_policy {
-        set(dns, "proxy-server-nameserver-policy", policy);
-    }
-    Ok(true)
+    None
 }
 
-/// The names mihomo accepts as a TUN device on macOS: `utun` and a number.
+/// rill uses nameserver-policy for node lookups only when there is no
+/// independent proxy-server-nameserver. Translate static hosts individually.
+fn adapt_node_dns(map: &mut Mapping, tun: bool, notes: &mut Vec<String>) -> Result<()> {
+    let providers = map
+        .get("proxy-providers")
+        .and_then(Value::as_mapping)
+        .is_some_and(|m| !m.is_empty());
+    let empty = Mapping::new();
+    let dns = map.get("dns").and_then(Value::as_mapping).unwrap_or(&empty);
+    if !tun && dns.get("enable").and_then(Value::as_bool) == Some(false) {
+        return Ok(());
+    }
+    let custom = dns
+        .get("proxy-server-nameserver-policy")
+        .and_then(Value::as_mapping)
+        .filter(|m| !m.is_empty());
+    let separate = has_dns_setting(dns, "proxy-server-nameserver");
+    if custom.is_none()
+        && (separate
+            || ["nameserver", "nameserver-policy", "fallback"]
+                .iter()
+                .any(|key| has_dns_setting(dns, key)))
+    {
+        return Ok(());
+    }
+    // An independent resolver must remain intact for dynamic servers and
+    // respect-rules, which would otherwise recurse through the proxy itself.
+    if custom.is_some()
+        && (providers || dns.get("respect-rules").and_then(Value::as_bool) == Some(true))
+    {
+        notes.push(
+            "rill 无法为动态节点或 respect-rules 转换节点 DNS 策略，已保留原有解析器。".into(),
+        );
+        return Ok(());
+    }
+
+    let mut scoped = Mapping::new();
+    let mut matched = false;
+    for host in map
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["server"].as_str())
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && s.parse::<std::net::IpAddr>().is_err()
+        })
+    {
+        if let Some(policy) = custom {
+            if let Some(upstream) = node_policy(policy, &host) {
+                set(&mut scoped, &host, upstream.clone());
+                matched = true;
+            } else if separate {
+                set(&mut scoped, &host, dns["proxy-server-nameserver"].clone());
+            }
+        } else if MESL_DOMAINS.iter().any(|domain| {
+            host.strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        }) {
+            set(
+                &mut scoped,
+                &host,
+                serde_yaml_ng::to_value(MESL_NAMESERVERS)?,
+            );
+            matched = true;
+        }
+    }
+    if !matched {
+        return Ok(());
+    }
+    let note = if custom.is_some() {
+        "已将自定义节点 DNS 策略应用到匹配的静态节点域名。"
+    } else {
+        "已为 MESL 节点域名启用专用 DNS。若整组仍然失败，请更新订阅以获取最新节点。"
+    };
+    let dns = section(map, "dns")?;
+    set(dns, "enable", true);
+    if !has_dns_setting(dns, "nameserver") {
+        let base = if tun {
+            &TUN_NAMESERVERS[..]
+        } else {
+            &["system"][..]
+        };
+        set(dns, "nameserver", serde_yaml_ng::to_value(base)?);
+    }
+    dns.remove("proxy-server-nameserver");
+    let main = section(dns, "nameserver-policy")?;
+    for (host, upstream) in scoped {
+        main.entry(host).or_insert(upstream);
+    }
+    notes.push(note.into());
+    Ok(())
+}
+
+/// The names rill accepts as a TUN device on macOS: `utun` and a number.
 #[cfg(any(target_os = "macos", test))]
 fn valid_utun(device: &str) -> bool {
-    device
-        .strip_prefix("utun")
-        .is_some_and(|index| !index.is_empty() && index.parse::<i16>().is_ok())
+    device.strip_prefix("utun").is_some_and(|index| {
+        index.bytes().all(|b| b.is_ascii_digit()) && index.parse::<i16>().is_ok()
+    })
 }
 
 pub(crate) fn name_of(value: &Value) -> Option<String> {
@@ -810,53 +870,17 @@ fn ip_rule_fallback(rule: &str) -> Option<String> {
     })
 }
 
-/// Makes a profile whose nodes were edited or deleted load again, without touching the
-/// imported copy. mihomo refuses a whole config over one unknown proxy type, one group member
-/// or rule target that no longer exists, or one group left without members. FlowBar drops
-/// what it cannot run and reports each kind of change.
+/// Remove references to deleted nodes and empty groups in the runtime copy.
+/// Protocol validation belongs to rill, including XPro and Mux.Cool.
 fn repair(map: &mut Mapping) -> Vec<String> {
     let mut notes = vec![];
-    let mut proxies = vec![];
-    if let Some(list) = map.get_mut("proxies").and_then(Value::as_sequence_mut) {
-        let mut skipped = vec![];
-        list.retain(|proxy| {
-            let unsupported = proxy["type"].as_str().is_some_and(|kind| {
-                UNSUPPORTED_PROXY_TYPES.contains(&kind.to_ascii_lowercase().as_str())
-            });
-            if unsupported {
-                skipped.push(name_of(&proxy["name"]).unwrap_or_else(|| "未命名".into()));
-            }
-            !unsupported
-        });
-        if !skipped.is_empty() {
-            notes.push(format!(
-                "已跳过 {} 个 mihomo 不支持的 XPro 节点：{}",
-                skipped.len(),
-                listed(&skipped)
-            ));
-        }
-        proxies.extend(list.iter().filter_map(|proxy| name_of(&proxy["name"])));
-        // rill accepted Xray's Mux.Cool here, but mihomo's smux is sing-mux and
-        // rejects it while loading the node. VLESS/VMess also work without this
-        // optional layer. Do not substitute smux/h2mux: the server speaks a
-        // different wire protocol. Leave supported multiplexers untouched.
-        let mut without_mux = vec![];
-        for proxy in list.iter_mut() {
-            let xray = matches!(proxy["type"].as_str(), Some("vless" | "vmess"));
-            let muxcool = proxy["smux"]["protocol"].as_str() == Some("muxcool");
-            if xray && muxcool {
-                without_mux.push(name_of(&proxy["name"]).unwrap_or_else(|| "未命名".into()));
-                proxy.as_mapping_mut().unwrap().remove("smux");
-            }
-        }
-        if !without_mux.is_empty() {
-            notes.push(format!(
-                "已关闭 {} 个节点上 mihomo 不支持的 Mux.Cool 多路复用，保留普通 VLESS/VMess 连接：{}",
-                without_mux.len(),
-                listed(&without_mux)
-            ));
-        }
-    }
+    let proxies: Vec<_> = map
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|proxy| name_of(&proxy["name"]))
+        .collect();
     let mut dangling = 0;
     let mut touched = std::collections::BTreeSet::new();
     let mut removed = vec![];
@@ -1059,8 +1083,7 @@ pub fn seed_geo(source: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn copy_providers(yaml: &str, source: &Path, destination: &Path) -> Result<()> {
-    let root = parse(yaml)?;
+fn copy_providers(root: &Value, source: &Path, destination: &Path) -> Result<()> {
     for kind in ["proxy-providers", "rule-providers"] {
         for (_, provider) in root[kind].as_mapping().into_iter().flatten() {
             let Some(path) = provider["path"].as_str() else {
@@ -1110,7 +1133,7 @@ pub fn import_profile(source: &Path, name: Option<&str>) -> Result<Settings> {
     // A bare relative file name has an empty parent, which breaks provider lookup.
     let source = &std::path::absolute(source).context("配置文件路径无效")?;
     let yaml = fs::read_to_string(source).context("无法读取 YAML 文件")?;
-    summary(&yaml)?;
+    let root = parse(&yaml)?;
     private_dir(&home())?;
     let data = home().join("Data");
     private_dir(&data)?;
@@ -1119,7 +1142,7 @@ pub fn import_profile(source: &Path, name: Option<&str>) -> Result<Settings> {
     if let Some(verge) = verge().filter(|verge| source.starts_with(verge)) {
         seed_geo(&verge, &data)?;
     }
-    copy_providers(&yaml, directory, &data)?;
+    copy_providers(&root, directory, &data)?;
     let mut settings = Settings::load();
     // Importing a file again, for example after a subscription update, replaces its profile.
     let name = profile_name(
@@ -1180,6 +1203,28 @@ proxy-groups:
     }
 
     #[test]
+    fn rill_defaults_and_selector_cache_are_controlled_by_flowbar() {
+        let settings = Settings {
+            selections: BTreeMap::from([("区域".into(), "东京".into())]),
+            ..Settings::default()
+        };
+        let yaml = "proxies: []
+x-flowbar-selections: {区域: other}
+subscriptions: [{url: https://example.invalid}]
+tun: {outbound-interface: en0}";
+        let root = parse(&runtime(yaml, &settings, "secret").unwrap()).unwrap();
+        assert_eq!(root[SELECTIONS]["区域"].as_str(), Some("东京"));
+        assert!(root["subscriptions"].is_null());
+        assert!(root["tun"]["outbound-interface"].is_null());
+        assert_eq!(root["strict"].as_bool(), Some(true));
+        assert_eq!(root["logbook"]["enable"].as_bool(), Some(false));
+        let yaml = format!("{yaml}\nstrict: false\nlogbook: {{enable: true}}");
+        let explicit = parse(&runtime(&yaml, &settings, "secret").unwrap()).unwrap();
+        assert_eq!(explicit["strict"].as_bool(), Some(false));
+        assert_eq!(explicit["logbook"]["enable"].as_bool(), Some(true));
+    }
+
+    #[test]
     fn missing_mesl_dns_is_scoped_to_node_lookups_in_both_modes() {
         let yaml = "proxies:
   - {name: A, server: A.911-GT2-RS.com.}
@@ -1208,11 +1253,14 @@ dns:
                 vec!["system"]
             };
             assert_eq!(dns["nameserver"], serde_yaml_ng::to_value(base).unwrap());
-            assert_eq!(dns["proxy-server-nameserver"], dns["nameserver"]);
-            assert!(dns["nameserver-policy"].is_null());
-            let policy = &dns["proxy-server-nameserver-policy"];
-            assert_eq!(policy.as_mapping().unwrap().len(), 2);
-            for key in ["+.911-gt2-rs.com", "+.911-gt3-rs.com"] {
+            assert!(dns["proxy-server-nameserver"].is_null());
+            let policy = &dns["nameserver-policy"];
+            assert_eq!(policy.as_mapping().unwrap().len(), 3);
+            for key in [
+                "a.911-gt2-rs.com",
+                "b.911-gt2-rs.com",
+                "sub.c.911-gt3-rs.com",
+            ] {
                 assert_eq!(
                     policy[key],
                     serde_yaml_ng::to_value(MESL_NAMESERVERS).unwrap()
@@ -1235,7 +1283,7 @@ dns:
             let dns = &parse(&runtime(&yaml, &settings, "test").unwrap()).unwrap()["dns"];
             assert_eq!(dns["enable"].as_bool(), Some(true));
             assert_eq!(
-                dns["proxy-server-nameserver-policy"]["+.911-gt2-rs.com"],
+                dns["nameserver-policy"]["probe.911-gt2-rs.com"],
                 serde_yaml_ng::to_value(MESL_NAMESERVERS).unwrap()
             );
             let yaml = format!(
@@ -1244,13 +1292,54 @@ dns:
             let original = parse(&yaml).unwrap();
             let dns = &parse(&runtime(&yaml, &settings, "test").unwrap()).unwrap()["dns"];
             assert_eq!(
-                dns["proxy-server-nameserver"],
-                original["dns"]["nameserver"]
+                dns["nameserver-policy"]["probe.911-gt2-rs.com"],
+                original["dns"]["proxy-server-nameserver-policy"]["+.911-gt2-rs.com"]
             );
             assert_eq!(
                 dns["proxy-server-nameserver-policy"],
                 original["dns"]["proxy-server-nameserver-policy"]
             );
+        }
+    }
+
+    #[test]
+    fn node_policies_keep_the_base_and_do_not_expand_to_unrelated_websites() {
+        let yaml = "proxies:
+  - {name: a, server: a.region.example.net}
+  - {name: b, server: b.region.example.net}
+  - {name: c, server: other.test}
+dns:
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [9.9.9.9]
+  proxy-server-nameserver-policy:
+    '+.example.net': [127.0.0.1:5301]
+    '+.region.example.net': [127.0.0.1:5302]
+    'a.region.example.net': [127.0.0.1:5303]";
+        let settings = Settings::default();
+        let root = parse(&runtime(yaml, &settings, "secret").unwrap()).unwrap();
+        let policy = &root["dns"]["nameserver-policy"];
+        assert_eq!(
+            policy["a.region.example.net"][0].as_str(),
+            Some("127.0.0.1:5303")
+        );
+        assert_eq!(
+            policy["b.region.example.net"][0].as_str(),
+            Some("127.0.0.1:5302")
+        );
+        assert_eq!(policy["other.test"][0].as_str(), Some("9.9.9.9"));
+        assert_eq!(policy.as_mapping().unwrap().len(), 3);
+        assert!(root["dns"]["proxy-server-nameserver"].is_null());
+        for extra in [
+            "  respect-rules: true",
+            "proxy-providers: {p: {type: file, path: ./test.yaml}}",
+        ] {
+            let guarded = format!("{yaml}\n{extra}");
+            let root = parse(&runtime(&guarded, &settings, "secret").unwrap()).unwrap();
+            assert_eq!(
+                root["dns"]["proxy-server-nameserver"][0].as_str(),
+                Some("9.9.9.9")
+            );
+            assert!(root["dns"]["nameserver-policy"].is_null());
         }
     }
 
@@ -1304,7 +1393,10 @@ dns:
         let off = render(&Settings::default()).unwrap();
         assert_eq!(off["ipv6"].as_bool(), Some(false));
         assert_eq!(off["dns"]["ipv6"].as_bool(), Some(false));
-        assert_eq!(off["tun"]["strict-route"].as_bool(), Some(true));
+        assert_eq!(
+            off["tun"]["strict-route"].as_bool(),
+            cfg!(target_os = "linux").then_some(true)
+        );
         let on = render(&Settings {
             ipv6: true,
             ..Settings::default()
@@ -1340,8 +1432,8 @@ dns:
         assert_eq!(root["dns"]["listen"].as_str(), Some("127.0.0.1:15353"));
     }
     #[test]
-    fn repairs_deleted_and_xpro_nodes_without_touching_the_rest() {
-        let yaml = "proxies:\n  - {name: 东京, type: ss, server: jp.example.com, port: 443}\n  - {name: 旧, type: XPro, server: 1.2.3.4, port: 443}\nproxy-groups:\n  - {name: 代理, type: select, proxies: [香港, 东京, 旧, 专线, DIRECT]}\n  - {name: 专线, type: select, proxies: [旧, 已删除]}\n  - {name: 只有专线, type: url-test, proxies: [专线]}\n  - {name: 订阅, type: select, use: [sub]}\n  - {name: 全部, type: select, include-all: true, proxies: [已删除]}\nproxy-providers:\n  sub: {type: http, url: https://example.com/sub, path: ./sub.yaml}\nsub-rules:\n  内部: ['DOMAIN,a.com,专线', 'MATCH,代理']\nrules:\n  - DOMAIN,b.com,专线\n  - AND,((DOMAIN,c.com),(NETWORK,UDP)),只有专线\n  - DOMAIN-REGEX,^(d|e)\\.com$,代理\n  - SUB-RULE,(DOMAIN,f.com),内部\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,代理\n";
+    fn repairs_deleted_nodes_but_keeps_xpro() {
+        let yaml = "proxies:\n  - {name: 东京, type: ss, server: jp.example.com, port: 443}\n  - {name: 旧, type: xpro, server: 1.2.3.4, port: 443}\nproxy-groups:\n  - {name: 代理, type: select, proxies: [香港, 东京, 旧, 专线, DIRECT]}\n  - {name: 专线, type: select, proxies: [已删除]}\n  - {name: 只有专线, type: url-test, proxies: [专线]}\n  - {name: 订阅, type: select, use: [sub]}\n  - {name: 全部, type: select, include-all: true, proxies: [已删除]}\nproxy-providers:\n  sub: {type: http, url: https://example.com/sub, path: ./sub.yaml}\nsub-rules:\n  内部: ['DOMAIN,a.com,专线', 'MATCH,代理']\nrules:\n  - DOMAIN,b.com,专线\n  - AND,((DOMAIN,c.com),(NETWORK,UDP)),只有专线\n  - DOMAIN-REGEX,^(d|e)\\.com$,代理\n  - SUB-RULE,(DOMAIN,f.com),内部\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,代理\n";
         let output = render(
             yaml,
             &Settings {
@@ -1360,7 +1452,7 @@ dns:
                 .filter_map(name_of)
                 .collect()
         };
-        assert_eq!(root["proxies"].as_sequence().unwrap().len(), 1);
+        assert_eq!(root["proxies"], parse(yaml).unwrap()["proxies"]);
         let groups: Vec<_> = root["proxy-groups"]
             .as_sequence()
             .unwrap()
@@ -1371,7 +1463,7 @@ dns:
         assert_eq!(groups, ["代理", "订阅", "全部"]);
         assert_eq!(
             names(&root["proxy-groups"][0]["proxies"]),
-            ["东京", "DIRECT"]
+            ["东京", "旧", "DIRECT"]
         );
         assert!(names(&root["proxy-groups"][2]["proxies"]).is_empty());
         assert_eq!(
@@ -1384,8 +1476,7 @@ dns:
             ]
         );
         assert_eq!(names(&root["sub-rules"]["内部"]), ["MATCH,代理"]);
-        assert_eq!(output.notes.len(), 4, "{:?}", output.notes);
-        assert!(output.notes[0].contains("XPro") && output.notes[0].contains("旧"));
+        assert_eq!(output.notes.len(), 3, "{:?}", output.notes);
         // An intact profile is left as it is.
         let intact = render(
             FIXTURE,
@@ -1400,7 +1491,7 @@ dns:
     }
     #[test]
     fn missing_server_policy_falls_back_to_proxy_without_changing_other_rules() {
-        let yaml = "proxies:\n  - {name: node, type: ss, server: 203.0.113.9, port: 443}\n  - {name: old, type: xpro, server: 203.0.113.10, port: 443}\nproxy-groups:\n  - {name: proxy, type: select, proxies: [node]}\n  - {name: dedicated, type: select, proxies: [old]}\nsub-rules:\n  internal: ['IP-CIDR,192.0.2.2/32,deleted,no-resolve']\nrules:\n  - IP-CIDR,203.0.113.9/32,node,no-resolve\n  - IP-CIDR,203.0.113.10/32,old,no-resolve\n  - IP-CIDR,203.0.113.11/32,dedicated\n  - IP-CIDR6,2001:db8::1/128,deleted,no-resolve\n  - IP-CIDR,192.0.2.1/32,DIRECT,no-resolve\n  - IP-CIDR,198.51.100.0/24,deleted,no-resolve\n  - IP-CIDR,198.51.100.1/32,deleted,src,no-resolve\n  - DOMAIN,example.com,deleted\n  - MATCH,proxy\n";
+        let yaml = "proxies:\n  - {name: node, type: ss, server: 203.0.113.9, port: 443}\nproxy-groups:\n  - {name: proxy, type: select, proxies: [node]}\n  - {name: dedicated, type: select, proxies: [old]}\nsub-rules:\n  internal: ['IP-CIDR,192.0.2.2/32,deleted,no-resolve']\nrules:\n  - IP-CIDR,203.0.113.9/32,node,no-resolve\n  - IP-CIDR,203.0.113.10/32,old,no-resolve\n  - IP-CIDR,203.0.113.11/32,dedicated\n  - IP-CIDR6,2001:db8::1/128,deleted,no-resolve\n  - IP-CIDR,192.0.2.1/32,DIRECT,no-resolve\n  - IP-CIDR,198.51.100.0/24,deleted,no-resolve\n  - IP-CIDR,198.51.100.1/32,deleted,src,no-resolve\n  - DOMAIN,example.com,deleted\n  - MATCH,proxy\n";
         for tun in [false, true] {
             let output = render(
                 yaml,
@@ -1477,17 +1568,9 @@ dns:
             .unwrap();
             let root = parse(&result.yaml).unwrap();
             assert_eq!(root["proxies"].as_sequence().unwrap().len(), 5);
-            for index in 0..3 {
-                let mut expected = original["proxies"][index].clone();
-                expected.as_mapping_mut().unwrap().remove("smux");
-                assert_eq!(root["proxies"][index], expected);
-            }
-            for index in 3..5 {
-                assert_eq!(root["proxies"][index], original["proxies"][index]);
-            }
+            assert_eq!(root["proxies"], original["proxies"]);
             assert_eq!(root["proxy-groups"], original["proxy-groups"]);
-            assert_eq!(result.notes.len(), 1);
-            assert!(result.notes[0].contains("Mux.Cool"));
+            assert!(result.notes.is_empty());
         }
     }
     #[test]
@@ -1531,6 +1614,7 @@ dns:
     }
     #[test]
     fn macos_tun_names_follow_utun_numbering() {
+        assert!(!valid_utun("utun-1") && !valid_utun("utun+1"));
         assert!(valid_utun("utun4") && valid_utun("utun1024"));
         assert!(!valid_utun("utun") && !valid_utun("FlowBar") && !valid_utun("utunx"));
         let root = parse(&runtime(FIXTURE, &Settings::default(), "secret").unwrap()).unwrap();
@@ -1763,17 +1847,24 @@ dns:
             .unwrap();
         let yaml =
             "proxies: []\nrule-providers:\n  local:\n    type: file\n    path: ./rules/test.yaml\n";
-        copy_providers(yaml, &source, &target).unwrap();
+        copy_providers(&parse(yaml).unwrap(), &source, &target).unwrap();
         let copied = fs::metadata(target.join("rules/test.yaml")).unwrap();
         assert!(copied.is_file() && copied.modified().unwrap() == age);
-        assert!(copy_providers(&yaml.replace("./rules/", "../"), &source, &target).is_err());
+        assert!(
+            copy_providers(
+                &parse(&yaml.replace("./rules/", "../")).unwrap(),
+                &source,
+                &target
+            )
+            .is_err()
+        );
         // Creating a symlink on Windows needs developer mode or administrator rights.
         #[cfg(unix)]
         std::os::unix::fs::symlink(source.join("rules/test.yaml"), source.join("link.yaml"))
             .unwrap();
         assert!(
             copy_providers(
-                &yaml.replace("./rules/test.yaml", "link.yaml"),
+                &parse(&yaml.replace("./rules/test.yaml", "link.yaml")).unwrap(),
                 &source,
                 &target
             )
