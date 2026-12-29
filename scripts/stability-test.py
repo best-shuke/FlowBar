@@ -107,7 +107,7 @@ def cycle(binary, env, data, runtime, proxy, controller, iteration, *, interrupt
             stop.touch()
             assert process.wait(timeout=10) == 0
             assert json.loads(status.read_text())['state'] == 'stopped'
-        assert not list((session / 'controllers').glob('*.json')), 'controller secret left behind'
+        assert not list((session / 'controllers').glob('*')), 'controller secret left behind'
         elapsed = time.monotonic() - start
         for port in (controller, proxy):
             with socket.socket() as sock:

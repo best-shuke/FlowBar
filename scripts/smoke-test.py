@@ -159,7 +159,7 @@ def check_resolvers(temp, custom=False):
                     'nameserver': [base],
                     'proxy-server-nameserver': [base],
                     'proxy-server-nameserver-policy': {
-                        '+.custom.invalid': [f'127.0.0.1:{dedicated.server_address[1]}'],
+                        '+.Custom.INVALID.': [f'127.0.0.1:{dedicated.server_address[1]}'],
                     },
                 })
             fixture.write_text(json.dumps({

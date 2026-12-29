@@ -684,25 +684,29 @@ fn has_dns_setting(dns: &Mapping, key: &str) -> bool {
     }
 }
 
+fn dns_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Resolve simple node policies from most to least specific. Keep wildcard
 /// patterns out of the main resolver so unrelated websites are unaffected.
-fn node_policy<'a>(policy: &'a Mapping, host: &str) -> Option<&'a Value> {
+fn node_policy<'a>(policy: &BTreeMap<String, &'a Value>, host: &str) -> Option<&'a Value> {
     if let Some(exact) = policy.get(host) {
         return Some(exact);
     }
     let mut suffix = host;
-    while let Some((_, parent)) = suffix.split_once('.') {
-        if let Some(value) = policy.get(format!("+.{suffix}")) {
+    loop {
+        if let Some(value) = policy.get(&format!("+.{suffix}")) {
             return Some(value);
         }
+        let (_, parent) = suffix.split_once('.')?;
         if suffix == host {
-            if let Some(value) = policy.get(format!("*.{parent}")) {
+            if let Some(value) = policy.get(&format!("*.{parent}")) {
                 return Some(value);
             }
         }
         suffix = parent;
     }
-    None
 }
 
 /// rill uses nameserver-policy for node lookups only when there is no
@@ -741,6 +745,12 @@ fn adapt_node_dns(map: &mut Mapping, tun: bool, notes: &mut Vec<String>) -> Resu
         return Ok(());
     }
 
+    let custom = custom.map(|policy| {
+        policy
+            .iter()
+            .filter_map(|(key, value)| Some((dns_name(key.as_str()?), value)))
+            .collect::<BTreeMap<_, _>>()
+    });
     let mut scoped = Mapping::new();
     let mut matched = false;
     for host in map
@@ -749,7 +759,7 @@ fn adapt_node_dns(map: &mut Mapping, tun: bool, notes: &mut Vec<String>) -> Resu
         .into_iter()
         .flatten()
         .filter_map(|p| p["server"].as_str())
-        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(dns_name)
         .filter(|s| {
             !s.is_empty()
                 && s.bytes()
@@ -757,7 +767,7 @@ fn adapt_node_dns(map: &mut Mapping, tun: bool, notes: &mut Vec<String>) -> Resu
                 && s.parse::<std::net::IpAddr>().is_err()
         })
     {
-        if let Some(policy) = custom {
+        if let Some(policy) = &custom {
             if let Some(upstream) = node_policy(policy, &host) {
                 set(&mut scoped, &host, upstream.clone());
                 matched = true;
@@ -796,9 +806,10 @@ fn adapt_node_dns(map: &mut Mapping, tun: bool, notes: &mut Vec<String>) -> Resu
     }
     dns.remove("proxy-server-nameserver");
     let main = section(dns, "nameserver-policy")?;
-    for (host, upstream) in scoped {
-        main.entry(host).or_insert(upstream);
+    for key in main.keys().filter_map(Value::as_str) {
+        scoped.remove(dns_name(key));
     }
+    main.extend(scoped);
     notes.push(note.into());
     Ok(())
 }
@@ -1344,6 +1355,29 @@ dns:
     }
 
     #[test]
+    fn static_dns_policies_normalize_domains_and_match_single_label_suffixes() {
+        let yaml = "proxies:
+  - {name: a, server: A.Example.com.}
+  - {name: b, server: sub.b.example.com}
+  - {name: c, server: c.example.com}
+  - {name: d, server: d.example.org}
+dns:
+  nameserver-policy: {'D.example.org': [1.2.3.4]}
+  proxy-server-nameserver: [9.9.9.9]
+  proxy-server-nameserver-policy:
+    '+.COM': [1.1.1.1]
+    '*.Example.com.': [2.2.2.2]
+    'a.Example.COM': [3.3.3.3]";
+        let root = parse(&runtime(yaml, &Settings::default(), "secret").unwrap()).unwrap();
+        let policy = &root["dns"]["nameserver-policy"];
+        assert_eq!(policy["a.example.com"][0].as_str(), Some("3.3.3.3"));
+        assert_eq!(policy["sub.b.example.com"][0].as_str(), Some("1.1.1.1"));
+        assert_eq!(policy["c.example.com"][0].as_str(), Some("2.2.2.2"));
+        assert_eq!(policy["D.example.org"][0].as_str(), Some("1.2.3.4"));
+        assert_eq!(policy.as_mapping().unwrap().len(), 4);
+    }
+
+    #[test]
     fn mesl_dns_preserves_explicit_resolvers_and_ignores_lookalikes() {
         let settings = Settings {
             tun: false,
@@ -1354,7 +1388,7 @@ dns:
             "nameserver: [9.9.9.9]",
             "proxy-server-nameserver: [9.9.9.9]",
             "nameserver-policy: {'+.com': 9.9.9.9}",
-            "proxy-server-nameserver-policy: {'+.com': 9.9.9.9}",
+            "proxy-server-nameserver-policy: {'+.example.org': 9.9.9.9}",
             "fallback: [9.9.9.9]",
         ] {
             let yaml =

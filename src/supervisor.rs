@@ -621,6 +621,7 @@ fn run_core(
     );
     // A forced exit skips rill's cleanup of its controller credentials.
     if let Some(path) = controller_file {
+        let _ = fs::remove_file(path.with_extension("tmp"));
         let _ = fs::remove_file(path);
     }
     result?;

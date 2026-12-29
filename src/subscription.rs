@@ -309,7 +309,7 @@ fn parse_response(output: &[u8]) -> Result<Download> {
     // parser error. A truncated download must not replace a working profile.
     let root = config::parse(&yaml).map_err(|_| {
         anyhow::anyhow!(
-            "订阅内容不是可用的 mihomo 配置。FlowBar 只支持完整 YAML，不支持 Base64 节点列表。"
+            "订阅内容不是可用的 rill / mihomo 配置。FlowBar 只支持完整 YAML，不支持 Base64 节点列表。"
         )
     })?;
     let nodes = root["proxies"].as_sequence();

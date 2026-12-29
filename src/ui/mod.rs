@@ -1141,7 +1141,7 @@ impl App {
         ensure!(!self.ui.borrow().subscribing, "正在下载订阅，请稍候。");
         let Some(url) = shell.ask_text(
             "从订阅链接导入",
-            "粘贴以 https:// 开头的订阅链接。FlowBar 会下载其中的 mihomo 配置，之后按服务器建议的间隔（默认每天）自动更新。",
+            "粘贴以 https:// 开头的订阅链接。FlowBar 会下载其中的 rill / mihomo 配置，之后按服务器建议的间隔（默认每天）自动更新。",
             "https://",
         ) else {
             return Ok(());
@@ -2463,7 +2463,7 @@ mod tests {
         assert_eq!(saved("zgo-or"), profile(&["a", "c"]));
 
         // Content that is not a profile never reaches the saved copy.
-        imported(&link, Err("订阅内容不是可用的 mihomo 配置".into()));
+        imported(&link, Err("订阅内容不是可用的 rill / mihomo 配置".into()));
         assert_eq!(shell.take_alerts(), ["FlowBar"]);
         assert_eq!(saved("zgo-or"), profile(&["a", "c"]));
 
